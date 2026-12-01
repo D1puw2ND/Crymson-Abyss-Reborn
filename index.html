@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
+  <title>Crimson Abyss: Reborn</title>
+  <style>
+    :root {
+      --bg: #0a070b;
+      --panel: rgba(20, 12, 22, 0.92);
+      --border: #4c1d2e;
+      --red: #dc2626;
+      --red-bright: #ef4444;
+      --gold: #fbbf24;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-right: env(safe-area-inset-right, 0px);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+      --safe-left: env(safe-area-inset-left, 0px);
+    }
+    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+      background: var(--bg); color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    #stage-wrap { position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+    canvas#game { width: 100%; height: 100%; display: block; image-rendering: pixelated; background: #0a070b; }
+
+    /* HUD clears reservedCorners */
+    #hud {
+      position: absolute; inset: 0; pointer-events: none;
+      padding: calc(12px + var(--safe-top)) calc(72px + var(--safe-right)) calc(12px + var(--safe-bottom)) calc(72px + var(--safe-left));
+      display: flex; flex-direction: column; justify-content: space-between;
+    }
+    #hud[hidden] { display: none; }
+    .hud-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+    .hud-box {
+      background: rgba(14, 8, 16, 0.82); border: 2px solid var(--border);
+      padding: 8px 12px; border-radius: 6px; pointer-events: auto;
+    }
+    .bar-wrap { width: 180px; height: 14px; background: #1e1320; border: 1px solid #522030; border-radius: 3px; overflow: hidden; margin-top: 4px; }
+    .bar-fill { height: 100%; transition: width 0.12s; }
+    .bar-hp { background: linear-gradient(90deg, #991b1b, #ef4444); }
+    .bar-exp { background: linear-gradient(90deg, #b45309, #fbbf24); height: 6px; }
+    .hud-stats { display: flex; gap: 14px; font-size: 13px; color: var(--gold); font-weight: 700; }
+    .hud-bottom { display: flex; justify-content: center; align-items: flex-end; gap: 10px; }
+    .skill-slot {
+      width: 58px; height: 58px; background: rgba(16, 10, 18, 0.88);
+      border: 2px solid var(--border); border-radius: 8px;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      position: relative; pointer-events: auto; cursor: pointer;
+    }
+    .skill-slot.ready { border-color: var(--gold); }
+    .skill-slot .key { position: absolute; top: 2px; left: 5px; font-size: 10px; color: var(--muted); }
+    .skill-slot .cd { position: absolute; inset: 0; background: rgba(0,0,0,0.68); display: flex; align-items: center; justify-content: center; font-weight: 700; color: #fff; font-size: 14px; }
+    .skill-slot .cd[hidden] { display: none; }
+    #boss-bar {
+      position: absolute; top: calc(74px + var(--safe-top)); left: 50%; transform: translateX(-50%);
+      width: min(460px, 80vw); background: rgba(14, 8, 16, 0.9); border: 2px solid var(--gold);
+      padding: 6px 10px; border-radius: 6px; text-align: center;
+    }
+    #boss-bar[hidden] { display: none; }
+    #save-badge {
+      position: absolute; bottom: calc(14px + var(--safe-bottom)); right: calc(16px + var(--safe-right));
+      font-size: 11px; color: var(--gold); background: rgba(14, 8, 16, 0.85);
+      border: 1px solid var(--border); padding: 4px 8px; border-radius: 4px;
+    }
+    #save-badge[hidden] { display: none; }
+
+    /* Overlay Panels */
+    .overlay {
+      position: absolute; inset: 0; background: rgba(6, 4, 9, 0.82);
+      display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 20;
+    }
+    .overlay[hidden] { display: none; }
+    .panel {
+      width: min(720px, 94vw); max-height: 88vh; overflow-y: auto;
+      background: var(--panel); border: 2px solid var(--red); border-radius: 10px;
+      padding: 20px; box-shadow: 0 0 36px rgba(220, 38, 38, 0.28);
+    }
+    h1 { margin: 0 0 4px; color: var(--red-bright); font-size: clamp(22px, 4vw, 34px); letter-spacing: 2px; text-align: center; }
+    h2 { margin: 0 0 12px; color: var(--gold); font-size: 18px; text-align: center; }
+    .sub { text-align: center; color: var(--muted); font-size: 13px; margin-bottom: 16px; }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; margin-top: 12px; }
+    button.btn {
+      background: #23131f; color: var(--text); border: 2px solid var(--border);
+      padding: 10px 16px; border-radius: 6px; font-family: inherit; font-weight: 700;
+      font-size: 14px; cursor: pointer; transition: 0.12s;
+    }
+    button.btn:hover { border-color: var(--gold); background: #33192a; }
+    button.btn.primary { background: var(--red); border-color: var(--gold); color: #fff; }
+    button.btn.primary:hover { background: var(--red-bright); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 10px; margin-top: 10px; }
+    .card {
+      background: rgba(12, 7, 15, 0.88); border: 2px solid var(--border);
+      border-radius: 8px; padding: 12px; display: flex; flex-direction: column; justify-content: space-between; gap: 6px;
+    }
+    .card h3 { margin: 0; font-size: 14px; color: var(--gold); }
+    .card p { margin: 0; font-size: 12px; color: var(--muted); }
+    .hint { text-align: center; font-size: 11px; color: var(--muted); margin-top: 14px; line-height: 1.5; }
+
+    /* Mobile Touch Controls */
+    #touch-controls { position: absolute; inset: 0; pointer-events: none; z-index: 15; }
+    #touch-controls[hidden] { display: none; }
+    #joy-base {
+      position: absolute; left: calc(22px + var(--safe-left)); bottom: calc(22px + var(--safe-bottom));
+      width: 116px; height: 116px; border-radius: 50%;
+      background: rgba(20, 12, 22, 0.55); border: 2px solid rgba(251, 191, 36, 0.5);
+      pointer-events: auto; touch-action: none;
+    }
+    #joy-knob {
+      position: absolute; left: 36px; top: 36px; width: 44px; height: 44px; border-radius: 50%;
+      background: rgba(220, 38, 38, 0.85); border: 2px solid var(--gold);
+    }
+    .touch-right {
+      position: absolute; right: calc(18px + var(--safe-right)); bottom: calc(18px + var(--safe-bottom));
+      display: grid; grid-template-columns: repeat(3, 56px); gap: 8px; pointer-events: auto;
+    }
+    .tbtn {
+      width: 56px; height: 56px; border-radius: 50%; border: 2px solid var(--gold);
+      background: rgba(26, 12, 20, 0.78); color: #fff; font-weight: 700; font-size: 11px;
+      display: flex; align-items: center; justify-content: center; touch-action: manipulation;
+    }
+    .tbtn.atk { background: rgba(220, 38, 38, 0.85); }
+    #host-status { position: fixed; top: 8px; left: 50%; transform: translateX(-50%); background: #7f1d1d; color: #fff; padding: 6px 12px; border-radius: 6px; z-index: 99; }
+  </style>
+</head>
+<body>
+  <div id="host-status" hidden></div>
+  <div id="stage-wrap">
+    <canvas id="game" width="1280" height="720"></canvas>
+
+    <div id="hud" hidden>
+      <div class="hud-top">
+        <div class="hud-box">
+          <div style="display:flex;justify-content:space-between;gap:12px;font-size:12px;font-weight:700;">
+            <span id="hud-hp-txt">HP 120/120</span>
+            <span id="hud-lvl-txt" style="color:var(--gold)">LV 1</span>
+          </div>
+          <div class="bar-wrap"><div id="hud-hp-bar" class="bar-fill bar-hp" style="width:100%"></div></div>
+          <div class="bar-wrap" style="height:6px;margin-top:3px;"><div id="hud-exp-bar" class="bar-fill bar-exp" style="width:0%"></div></div>
+          <div id="hud-buffs" style="font-size:11px;color:#38bdf8;margin-top:4px;"></div>
+        </div>
+
+        <div class="hud-box hud-stats">
+          <span id="hud-stage">STAGE 1</span>
+          <span id="hud-score">SCORE 0</span>
+          <span id="hud-souls">SOULS 0</span>
+          <span id="hud-pwr">PWR 0</span>
+          <span id="hud-foes" style="color:#f87171">FOES 0</span>
+          <button id="btn-hud-pause" class="btn" style="padding:3px 8px;font-size:11px;">❚❚</button>
+        </div>
+      </div>
+
+      <div id="boss-bar" hidden>
+        <div id="boss-name" style="font-size:13px;font-weight:700;color:var(--gold)">BOSS</div>
+        <div class="bar-wrap" style="width:100%;height:14px;"><div id="boss-hp-fill" class="bar-fill bar-hp" style="width:100%"></div></div>
+      </div>
+
+      <div class="hud-bottom">
+        <div class="skill-slot ready" id="slot-0"><span class="key">1</span><span id="sk-icon-0">🗡</span><div class="cd" id="sk-cd-0" hidden></div></div>
+        <div class="skill-slot ready" id="slot-1"><span class="key">2</span><span id="sk-icon-1">🔥</span><div class="cd" id="sk-cd-1" hidden></div></div>
+        <div class="skill-slot ready" id="slot-2"><span class="key">3</span><span id="sk-icon-2">☄</span><div class="cd" id="sk-cd-2" hidden></div></div>
+        <div class="skill-slot ready" id="slot-flask"><span class="key">Q</span><span>🧪</span><span id="hud-flask" style="font-size:11px;color:#4ade80">2</span></div>
+      </div>
+    </div>
+
+    <div id="touch-controls" hidden>
+      <div id="joy-base"><div id="joy-knob"></div></div>
+      <div class="touch-right">
+        <button class="tbtn" id="t-sk1">S1</button>
+        <button class="tbtn" id="t-sk2">S2</button>
+        <button class="tbtn" id="t-sk3">S3</button>
+        <button class="tbtn" id="t-flask">HP</button>
+        <button class="tbtn" id="t-dash">DASH</button>
+        <button class="tbtn" id="t-jump">JMP</button>
+        <div></div>
+        <div></div>
+        <button class="tbtn atk" id="t-atk">ATK</button>
+      </div>
+    </div>
+
+    <div id="save-badge" hidden>Saved</div>
+    <div id="overlay" class="overlay"></div>
+  </div>
+  <script type="module" src="src/main.js"></script>
+</body>
+</html>
