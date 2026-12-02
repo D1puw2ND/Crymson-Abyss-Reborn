@@ -61,3 +61,21 @@ Karena seluruh kode bersifat statis (tanpa backend wajib dan tanpa dependensi as
 
 - **Tanpa aset eksternal**: Semua sprite pixel-art, efek partikel, pencahayaan, musik, dan efek suara dihasilkan secara prosedural melalui Canvas 2D dan Web Audio API.
 - **Tanpa ketergantungan PlayDrop**: `src/sdk-bootstrap.js` otomatis mendeteksi lingkungan standalone dan melewati pemuatan SDK PlayDrop sehingga game berjalan penuh secara offline/mandiri.
+
+## Mode Explore (Metroidvania) — perubahan besar
+
+Sistem **stage dihapus**. Game kini berupa 5 world besar yang saling terhubung lewat pintu dan bisa dijelajahi bebas:
+
+- Layout **World 1 (Blood Forest)** dari referensi *Infested Shipwreck* (spawn di ujung kiri), **World 2 (Ashen Ruins)** dari referensi *Cavern* (gua vertikal).
+- World 3-5 sementara memakai varian cermin/putar dari dua layout tersebut (ganti dengan map baru kapan saja).
+- Tidak ada gerbang paksa: pintu antar-world selalu terbuka dan **tidak ada petunjuk arah**. Pemain harus menemukannya sendiri.
+- Peta (Tab/M) hanya menampilkan area yang sudah dijelajahi (fog-of-war), minimap di pojok HUD.
+- Api unggun (pink) = checkpoint: `E` untuk istirahat (heal penuh + musuh respawn). Pintu (oranye): `E` untuk masuk.
+- Peti memberi pilihan hadiah roguelite. Setiap world punya satu boss di arena tersembunyi (opsional).
+- Sinematik fly-over peta saat New Game (bisa dilewati dengan tombol apa saja).
+
+### Membuat ulang / mengganti map
+
+Map digenerate oleh `tools/worldgen.py` + `tools/build_all.py` (Python: Pillow, numpy, scipy) dari screenshot referensi,
+lalu diekspor ke `src/abyss/worlds/worldN.js` (tile: 0 udara, 1 batu, 2 platform satu arah).
+Generator otomatis memastikan seluruh area bisa dijangkau **dan** dikembalikan dengan lompat/double-jump.

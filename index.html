@@ -145,7 +145,7 @@
         </div>
 
         <div class="hud-box hud-stats">
-          <span id="hud-stage">STAGE 1</span>
+          <span id="hud-stage">WORLD</span>
           <span id="hud-score">SCORE 0</span>
           <span id="hud-souls">SOULS 0</span>
           <span id="hud-pwr">PWR 0</span>
@@ -153,6 +153,8 @@
           <button id="btn-hud-pause" class="btn" style="padding:3px 8px;font-size:11px;">❚❚</button>
         </div>
       </div>
+
+      <canvas id="minimap" width="210" height="126" style="position:absolute;right:calc(72px + var(--safe-right));top:calc(78px + var(--safe-top));width:210px;height:126px;background:rgba(8,10,26,0.72);border:2px solid var(--border);border-radius:6px;pointer-events:none;image-rendering:pixelated;"></canvas>
 
       <div id="boss-bar" hidden>
         <div id="boss-name" style="font-size:13px;font-weight:700;color:var(--gold)">BOSS</div>
@@ -176,8 +178,8 @@
         <button class="tbtn" id="t-flask">HP</button>
         <button class="tbtn" id="t-dash">DASH</button>
         <button class="tbtn" id="t-jump">JMP</button>
-        <div></div>
-        <div></div>
+        <button class="tbtn" id="t-act">ACT</button>
+        <button class="tbtn" id="t-map">MAP</button>
         <button class="tbtn atk" id="t-atk">ATK</button>
       </div>
     </div>
