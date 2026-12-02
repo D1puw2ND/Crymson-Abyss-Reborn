@@ -31,10 +31,7 @@
   },
   "devDependencies": {
     "esbuild": "0.25.12",
-    "playdrop-sdk-types": "file:vendor/playdrop-sdk-types-0.35.1.tgz",
     "playwright": "1.62.1"
   },
-  "playdrop": {
-    "sdkTypesVersion": "0.35.1"
-  }
+  
 }
