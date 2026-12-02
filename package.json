@@ -4,7 +4,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node build.mjs",
     "test": "node --test tests/*.test.mjs",
     "dev": "node serve.mjs",
     "test:browser": "node tests/run-browser.mjs tests/browser.mjs",
