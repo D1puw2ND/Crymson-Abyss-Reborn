@@ -275,15 +275,15 @@ export const MISSIONS = [
   { id: "defeat_boss", name: { id: "Kalahkan 1 Boss", en: "Defeat a Boss" }, target: 1, rewardSouls: 120 },
   { id: "crit_10", name: { id: "Lakukan 10 Critical Hit", en: "Land 10 Critical Hits" }, target: 10, rewardSouls: 50 },
   { id: "use_skills", name: { id: "Gunakan 3 Jenis Skill", en: "Use 3 Different Skills" }, target: 3, rewardSouls: 55 },
-  { id: "no_hit_stage", name: { id: "Selesaikan Stage Tanpa Terkena Hit", en: "Clear a Stage Hitless" }, target: 1, rewardSouls: 90 },
+  { id: "no_hit_stage", name: { id: "Kalahkan Boss Tanpa Terkena Hit", en: "Defeat a Boss Hitless" }, target: 1, rewardSouls: 90 },
 ];
 
 export const ACHIEVEMENTS = [
   { id: "first_blood", name: "First Blood", desc: { id: "Kalahkan musuh pertama", en: "Defeat your first enemy" } },
-  { id: "survivor", name: "Survivor", desc: { id: "Capai Stage 3", en: "Reach Stage 3" } },
+  { id: "survivor", name: "Survivor", desc: { id: "Kunjungi 3 world berbeda", en: "Visit 3 different worlds" } },
   { id: "boss_slayer", name: "Boss Slayer", desc: { id: "Kalahkan seorang Boss", en: "Defeat a Boss" } },
-  { id: "untouchable", name: "Untouchable", desc: { id: "Selesaikan stage tanpa terkena damage", en: "Clear a stage without taking damage" } },
+  { id: "untouchable", name: "Untouchable", desc: { id: "Kalahkan boss tanpa terkena damage", en: "Defeat a boss without taking damage" } },
   { id: "skill_master", name: "Skill Master", desc: { id: "Gunakan skill 15 kali", en: "Cast skills 15 times" } },
   { id: "weapon_master", name: "Weapon Master", desc: { id: "Tingkatkan senjata ke Lv 3", en: "Upgrade a weapon to Lv 3" } },
-  { id: "abyss_conqueror", name: "Abyss Conqueror", desc: { id: "Taklukkan Stage 10", en: "Conquer Stage 10" } },
+  { id: "abyss_conqueror", name: "Abyss Conqueror", desc: { id: "Kalahkan Penguasa Crimson Abyss", en: "Defeat the Ruler of the Crimson Abyss" } },
 ];

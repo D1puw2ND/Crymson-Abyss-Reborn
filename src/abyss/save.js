@@ -23,6 +23,7 @@ export function createDefaultSave() {
     equippedSkills: ["throwing_knives", "fire_bomb", "meteor"],
     settings: { musicVol: 0.35, sfxVol: 0.6, graphics: "HIGH", lang: "id" },
     checkpoint: null,
+    explore: { chests: {}, bosses: {}, maps: {}, visited: [] },
   };
 }
 
@@ -41,6 +42,8 @@ export function loadSave() {
       weaponMastery: { ...def.weaponMastery, ...(parsed.weaponMastery || {}) },
       skillLevels: { ...def.skillLevels, ...(parsed.skillLevels || {}) },
       settings: { ...def.settings, ...(parsed.settings || {}) },
+      explore: { ...def.explore, ...(parsed.explore || {}) },
+      checkpoint: parsed.checkpoint && parsed.checkpoint.world ? parsed.checkpoint : null,
       equippedSkills: Array.isArray(parsed.equippedSkills) && parsed.equippedSkills.length === 3
         ? parsed.equippedSkills
         : def.equippedSkills,

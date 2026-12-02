@@ -10,9 +10,67 @@ import {
   ACHIEVEMENTS,
 } from "./data.js";
 import { createSpriteBank } from "./sprites.js";
+import W1 from "./worlds/world1.js";
+import W2 from "./worlds/world2.js";
+import W3 from "./worlds/world3.js";
+import W4 from "./worlds/world4.js";
+import W5 from "./worlds/world5.js";
 
+// ---------------------------------------------------------------------------------------------
+// Crimson Abyss: Reborn — EXPLORE MODE (Metroidvania-style)
+// 5 big interconnected worlds traced from reference map screenshots. No stages: roam freely,
+// hunt monsters, rest at bonfires, find the world doors yourself (no navigation hints).
+// ---------------------------------------------------------------------------------------------
+
+export const TS = 32; // tile size in px
 const GRAVITY = 1520;
-const WORLD_H = 720;
+export const WORLDS = [null, W1, W2, W3, W4, W5];
+export const FINAL_WORLD = 5;
+
+// Door index = order by vertical position inside the world (top first). Every door has exactly one partner.
+export const DOOR_LINKS = {
+  "1:0": [2, 0], "2:0": [1, 0],
+  "1:1": [3, 0], "3:0": [1, 1],
+  "2:1": [4, 0], "4:0": [2, 1],
+  "3:1": [5, 0], "5:0": [3, 1],
+  "4:1": [5, 1], "5:1": [4, 1],
+};
+
+const decodeCache = {};
+function decodeWorld(id) {
+  if (decodeCache[id]) return decodeCache[id];
+  const d = WORLDS[id];
+  const g = new Uint8Array(d.w * d.h);
+  let p = 0;
+  for (let i = 0; i < d.tiles.length; i += 2) {
+    g.fill(d.tiles[i], p, p + d.tiles[i + 1]);
+    p += d.tiles[i + 1];
+  }
+  return (decodeCache[id] = { d, g });
+}
+
+function packBits(u8) {
+  const n = Math.ceil(u8.length / 8);
+  let s = "";
+  for (let i = 0; i < n; i++) {
+    let b = 0;
+    for (let k = 0; k < 8; k++) if (u8[i * 8 + k]) b |= 1 << k;
+    s += String.fromCharCode(b);
+  }
+  return btoa(s);
+}
+function unpackBits(str, len) {
+  const out = new Uint8Array(len);
+  try {
+    const s = atob(str);
+    for (let i = 0; i < s.length; i++) {
+      const b = s.charCodeAt(i);
+      for (let k = 0; k < 8; k++) if (b & (1 << k)) out[i * 8 + k] = 1;
+    }
+  } catch {}
+  return out;
+}
+const hash2 = (x, y) => (((x * 73856093) ^ (y * 19349663)) >>> 0);
 
 export class AbyssEngine {
   constructor(canvas, audio, saveData, callbacks) {
@@ -23,11 +81,11 @@ export class AbyssEngine {
     this.cb = callbacks;
     this.sprites = createSpriteBank();
 
-    this.state = "menu"; // menu | playing | paused | reward | dead | victory
-    this.stage = 1;
+    this.state = "menu"; // menu | playing | paused | reward | dead | victory | cinematic
+    this.world = 1;
     this.score = 0;
     this.runTime = 0;
-    this.stageHitTaken = false;
+    this.bossHitTaken = false;
     this.hitStop = 0;
     this.shakeTime = 0;
     this.shakeMag = 0;
@@ -35,6 +93,10 @@ export class AbyssEngine {
     this.bannerText = "";
     this.bannerTimer = 0;
     this.camera = { x: 0, y: 0 };
+    this.transition = null; // {t, dur, phase, action}
+    this.prompt = null;
+    this.cine = null;
+    this.lang = "id";
 
     // Input state
     this.keys = new Set();
@@ -42,14 +104,28 @@ export class AbyssEngine {
     this.jumpBuffer = 0;
     this.dropTimer = 0;
 
-    // World
-    this.worldW = 2000;
-    this.platforms = [];
+    // World (filled by loadWorld)
+    this.wd = null;
+    this.grid = new Uint8Array(4);
+    this.tw = 2;
+    this.th = 2;
+    this.worldW = 64;
+    this.worldH = 64;
     this.hazards = [];
     this.chests = [];
     this.enemies = [];
     this.boss = null;
-    this.gate = { x: 1860, y: 510, w: 60, h: 110, open: false };
+    this.rests = [];
+    this.doors = [];
+    this.decor = [];
+    this.enemyTotal = 0;
+    this.killedInWorld = 0;
+    this.lastRest = { world: 1, idx: 0 };
+    this.disc = new Uint8Array(4);
+    this.mapDirty = true;
+    this.mapCanvas = typeof document !== "undefined" ? document.createElement("canvas") : null;
+    this.mapImg = null;
+    this.discTimer = 0;
 
     // Object pools
     this.projectiles = [];
@@ -60,9 +136,9 @@ export class AbyssEngine {
     this.afterimages = [];
     this.rings = [];
     this.time = 0;
-    this.ambientMotes = Array.from({ length: 42 }, (_, i) => ({
-      x: (i * 197) % 2000,
-      y: 40 + ((i * 83) % 580),
+    this.ambientMotes = Array.from({ length: 46 }, (_, i) => ({
+      x: (i * 197) % 1280,
+      y: (i * 83) % 720,
       size: i % 3 === 0 ? 4 : 3,
       speedY: -8 - (i % 5) * 4,
       speedX: ((i % 7) - 3) * 4,
@@ -72,13 +148,24 @@ export class AbyssEngine {
     this.resetRunState();
   }
 
-  getBiome(stage = this.stage) {
-    const idx = Math.min(BIOMES.length - 1, Math.floor((stage - 1) / 2) % BIOMES.length);
-    return BIOMES[idx];
+  getBiome() {
+    return BIOMES[this.wd ? this.wd.biome : 0] || BIOMES[0];
   }
 
-  isBossStage(stage = this.stage) {
-    return stage > 0 && stage % 5 === 0;
+  explore() {
+    const s = this.save;
+    if (!s.explore) s.explore = {};
+    const e = s.explore;
+    e.chests = e.chests || {};
+    e.bosses = e.bosses || {};
+    e.maps = e.maps || {};
+    e.visited = e.visited || [];
+    return e;
+  }
+
+  tile(tx, ty) {
+    if (tx < 0 || ty < 0 || tx >= this.tw || ty >= this.th) return 1;
+    return this.grid[ty * this.tw + tx];
   }
 
   resetRunState() {
@@ -156,42 +243,51 @@ export class AbyssEngine {
     return { atk: Math.round(rawAtk), defense: Math.round(defense), critChance, speed, atkSpeed, skillPow, cdr, dr, lifesteal, powerRating, wep };
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // Run / world lifecycle
+  // ---------------------------------------------------------------------------------------------
   startNewRun() {
-    this.stage = 1;
     this.score = 0;
     this.runTime = 0;
     this.resetRunState();
-    this.loadStage(1, true);
-    this.state = "playing";
+    const e = this.explore();
+    e.chests = {}; e.bosses = {}; e.maps = {}; e.visited = [];
+    this.lastRest = { world: 1, idx: 0 };
+    this.loadWorld(1, { type: "rest", index: 0 }, false);
     this.audio.unlock();
     this.audio.startBgm("combat");
+    this.saveCheckpoint();
+    this.startCinematic();
     this.cb.onStateChange?.();
   }
 
   continueFromCheckpoint() {
     const cp = this.save.checkpoint;
-    if (!cp) return this.startNewRun();
+    if (!cp || !cp.world) return this.startNewRun();
     this.resetRunState();
-    this.stage = cp.stage || 1;
     this.score = cp.score || 0;
     this.runTime = cp.runTime || 0;
     this.player.level = cp.level || 1;
     this.player.exp = cp.exp || 0;
     this.player.expNext = cp.expNext || 60;
     this.player.maxHp = Math.max(this.player.maxHp, cp.maxHp || this.player.maxHp);
-    this.player.hp = Math.max(Math.round(this.player.maxHp * 0.65), cp.hp || this.player.maxHp);
-    this.player.flasks = Math.max(1, cp.flasks ?? this.player.maxFlasks);
+    this.player.hp = this.player.maxHp;
+    this.player.flasks = this.player.maxFlasks;
     if (cp.runBonuses) this.player.runBonuses = { ...this.player.runBonuses, ...cp.runBonuses };
-    this.loadStage(this.stage, false);
+    this.lastRest = { world: cp.world, idx: cp.rest || 0 };
+    this.loadWorld(cp.world, { type: "rest", index: cp.rest || 0 }, false);
     this.state = "playing";
     this.audio.unlock();
-    this.audio.startBgm(this.isBossStage(this.stage) ? "boss" : "combat");
+    this.audio.startBgm("combat");
     this.cb.onStateChange?.();
   }
 
   saveCheckpoint() {
+    const e = this.explore();
+    e.maps[this.world] = packBits(this.disc);
     this.save.checkpoint = {
-      stage: this.stage,
+      world: this.lastRest.world,
+      rest: this.lastRest.idx,
       score: this.score,
       runTime: this.runTime,
       level: this.player.level,
@@ -205,117 +301,130 @@ export class AbyssEngine {
     this.cb.onSave?.();
   }
 
-  loadStage(stageNum, shouldSave = true) {
-    this.stage = stageNum;
-    this.stageHitTaken = false;
+  /** entry: {type:"rest"|"door", index} */
+  loadWorld(id, entry, shouldSave = true) {
+    const { d, g } = decodeWorld(id);
+    const e = this.explore();
+    this.world = id;
+    this.wd = d;
+    this.grid = g;
+    this.tw = d.w;
+    this.th = d.h;
+    this.worldW = d.w * TS;
+    this.worldH = d.h * TS;
     this.projectiles.length = 0;
     this.slashEffects.length = 0;
     this.meteors.length = 0;
-    this.enemies.length = 0;
-    this.chests.length = 0;
+    this.particles.length = 0;
+    this.floatingTexts.length = 0;
     this.boss = null;
+    this.prompt = null;
 
-    const biome = this.getBiome(stageNum);
-    const bossStage = this.isBossStage(stageNum);
-    this.worldW = bossStage ? 1280 : 1960 + Math.min(600, stageNum * 70);
-    const floorY = 600;
+    // fog-of-war memory
+    const saved = e.maps[id];
+    this.disc = saved ? unpackBits(saved, d.w * d.h) : new Uint8Array(d.w * d.h);
+    this.rebuildMapImage();
 
-    // Ground + one-way platforms (S to drop through!)
-    this.platforms = [{ x: 0, y: floorY, w: this.worldW, h: 140, oneWay: false }];
-    this.hazards = [];
+    // static objects
+    this.hazards = d.hazards.map(([x, y, w]) => ({ x: x * TS, y: (y + 1) * TS - 14, w: w * TS, h: 14, type: this.getBiome().hazardType, color: this.getBiome().hazardColor }));
+    const opened = e.chests[id] || [];
+    this.chests = d.chests.map(([x, y], i) => ({ id: i, x: x * TS + 2, y: (y + 1) * TS - 24, w: 36, h: 24, opened: opened.includes(i) }));
+    this.rests = d.rests.map(([x, y], i) => ({ id: i, tx: x, ty: y, x: x * TS + TS / 2 - 26, y: (y + 1) * TS - 52, w: 52, h: 52 }));
+    this.doors = d.doors.map(([x, y], i) => {
+      const link = DOOR_LINKS[`${id}:${i}`];
+      return { id: i, tx: x, ty: y, x: x * TS + TS / 2 - 34, y: (y + 1) * TS - 100, w: 68, h: 100, to: link ? link[0] : 1, toDoor: link ? link[1] : 0 };
+    });
+    this.decor = d.decor.map(([k, x, y]) => ({ kind: k, x: x * TS + TS / 2, y: (y + 1) * TS }));
+    this.spawnWorldEnemies();
+    if (!e.bosses[id]) this.spawnBoss();
 
-    if (bossStage) {
-      this.platforms.push(
-        { x: 180, y: 470, w: 220, h: 18, oneWay: true },
-        { x: 530, y: 390, w: 220, h: 18, oneWay: true },
-        { x: 880, y: 470, w: 220, h: 18, oneWay: true }
-      );
-      this.spawnBoss(biome, stageNum);
-      this.bannerText = `${biome.bossName.id} — ${biome.bossTitle.id}`;
-      this.bannerTimer = 3.2;
-      this.audio.startBgm("boss");
-    } else {
-      // Procedural platforms, hazards, chests & enemies
-      const segs = Math.floor((this.worldW - 420) / 260);
-      for (let i = 0; i < segs; i++) {
-        const px = 260 + i * 260 + ((i * 53 + stageNum * 29) % 70);
-        const py = 465 - ((i + stageNum) % 3) * 62;
-        this.platforms.push({ x: px, y: py, w: 170, h: 18, oneWay: true });
-        if (i % 2 === 1) {
-          this.hazards.push({ x: px + 30, y: floorY - 12, w: 72, h: 12, type: biome.hazardType, color: biome.hazardColor });
-        }
-      }
-      // Treasure chest
-      this.chests.push({ x: Math.round(this.worldW * 0.52), y: floorY - 24, w: 36, h: 24, opened: false });
+    // player placement
+    let node = d.spawn;
+    if (entry?.type === "rest") node = d.rests[entry.index] || d.spawn;
+    if (entry?.type === "door") node = d.doors[entry.index] || d.spawn;
+    const pl = this.player;
+    pl.x = node[0] * TS + (TS - pl.w) / 2;
+    pl.y = (node[1] + 1) * TS - pl.h - 0.5;
+    pl.vx = 0;
+    pl.vy = 0;
+    this.camera.x = Math.max(0, Math.min(this.worldW - this.canvas.width, pl.x - this.canvas.width * 0.5));
+    this.camera.y = Math.max(0, Math.min(this.worldH - this.canvas.height, pl.y - this.canvas.height * 0.55));
+    this.revealAround(true);
 
-      // Spawn varied enemies (balanced damage, 20-30% gentler early)
-      const pool = stageNum === 1
-        ? ["melee", "archer", "flying"]
-        : stageNum <= 3
-          ? ["melee", "archer", "flying", "tank", "assassin"]
-          : ["melee", "archer", "flying", "tank", "assassin", "mage", "elite"];
-      const count = 4 + Math.min(7, stageNum);
-      for (let i = 0; i < count; i++) {
-        const typeKey = pool[(i + stageNum) % pool.length];
-        const ex = 430 + (i * (this.worldW - 620)) / count;
-        this.spawnEnemy(typeKey, ex, floorY - 46, stageNum);
-      }
-      this.bannerText = `STAGE ${stageNum} · ${biome.name.id}`;
-      this.bannerTimer = 2.6;
-      this.audio.startBgm("combat");
-    }
-
-    this.gate = { x: this.worldW - 110, y: floorY - 108, w: 64, h: 108, open: false };
-    this.player.x = 96;
-    this.player.y = floorY - this.player.h - 4;
-    this.player.vx = 0;
-    this.player.vy = 0;
-    this.camera.x = 0;
-
-    if (stageNum >= 3) this.unlockAchievement("survivor");
+    if (!e.visited.includes(id)) e.visited.push(id);
+    if (e.visited.length >= 3) this.unlockAchievement("survivor");
+    this.bannerText = this.wd.name.toUpperCase();
+    this.bannerTimer = 2.8;
+    this.audio.startBgm("combat");
     if (shouldSave) this.saveCheckpoint();
     this.cb.onHudUpdate?.();
   }
 
-  spawnEnemy(typeKey, x, y, stageNum) {
+  spawnWorldEnemies() {
+    this.enemies.length = 0;
+    this.killedInWorld = 0;
+    for (const [type, x, y] of this.wd.enemies) {
+      const def = ENEMY_TYPES[type];
+      if (!def) continue;
+      this.spawnEnemy(type, x * TS + (TS - def.w) / 2, (y + 1) * TS - def.h - 0.5);
+    }
+    this.enemyTotal = this.enemies.length;
+  }
+
+  respawnEnemies() {
+    this.projectiles.length = 0;
+    this.spawnWorldEnemies();
+  }
+
+  spawnEnemy(typeKey, x, y) {
     const def = ENEMY_TYPES[typeKey];
-    const scale = 1 + (stageNum - 1) * 0.16;
+    const w = this.world;
     this.enemies.push({
       ...def,
       type: typeKey,
       x,
-      y: def.flies ? y - 110 : y,
+      y: def.flies ? y - 120 : y,
       vx: 0,
       vy: 0,
-      hp: Math.round(def.hp * scale),
-      maxHp: Math.round(def.hp * scale),
-      dmg: Math.round(def.dmg * (1 + (stageNum - 1) * 0.11)),
+      hp: Math.round(def.hp * (1 + (w - 1) * 0.32)),
+      maxHp: Math.round(def.hp * (1 + (w - 1) * 0.32)),
+      dmg: Math.round(def.dmg * (1 + (w - 1) * 0.22)),
       facing: -1,
       state: "patrol",
       patrolOrigin: x,
       cd: 0.6 + Math.random() * 0.6,
       windup: 0,
       hitFlash: 0,
+      kbT: 0,
+      losT: Math.random() * 0.2,
+      los: false,
+      jumpCd: 0,
+      grounded: false,
       debuffs: {},
       dead: false,
     });
   }
 
-  spawnBoss(biome, stageNum) {
-    const scale = 1 + (stageNum / 5 - 1) * 0.45;
-    const hp = Math.round(420 * scale);
+  spawnBoss() {
+    const biome = this.getBiome();
+    const b = this.wd.boss;
+    const w = this.world;
+    const hp = Math.round(900 * (1 + (w - 1) * 0.45));
     this.boss = {
       name: biome.bossName,
       title: biome.bossTitle,
-      x: 920,
-      y: 516,
+      ax0: b.x0 * TS,
+      ax1: (b.x1 + 1) * TS,
+      floorY: (b.y + 1) * TS,
+      x: ((b.x0 + b.x1) / 2) * TS,
+      y: (b.y + 1) * TS - 84,
       w: 84,
       h: 84,
       vx: 0,
       vy: 0,
       hp,
       maxHp: hp,
-      dmg: Math.round(18 * (1 + (stageNum - 1) * 0.08)),
+      dmg: Math.round(18 * (1 + (w - 1) * 0.3)),
       facing: -1,
       phase: 1,
       cd: 1.4,
@@ -323,9 +432,256 @@ export class AbyssEngine {
       pattern: 0,
       telegraphText: "",
       hitFlash: 0,
+      awake: false,
       debuffs: {},
       dead: false,
     };
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Interactions: rest at bonfire, travel through doors
+  // ---------------------------------------------------------------------------------------------
+  nearbyInteract() {
+    const pl = this.player;
+    for (const r of this.rests) {
+      if (this.rectsOverlap(pl.x, pl.y, pl.w, pl.h, r.x - 14, r.y - 10, r.w + 28, r.h + 20)) return { kind: "rest", obj: r };
+    }
+    for (const d of this.doors) {
+      if (this.rectsOverlap(pl.x, pl.y, pl.w, pl.h, d.x - 10, d.y - 10, d.w + 20, d.h + 20)) return { kind: "door", obj: d };
+    }
+    return null;
+  }
+
+  interact() {
+    if (this.state !== "playing" || this.transition) return;
+    const n = this.nearbyInteract();
+    if (!n) return;
+    const pl = this.player;
+    if (n.kind === "rest") {
+      pl.hp = pl.maxHp;
+      pl.flasks = pl.maxFlasks;
+      pl.debuffs = {};
+      this.lastRest = { world: this.world, idx: n.obj.id };
+      this.respawnEnemies();
+      this.audio.playLevelUp();
+      this.spawnParticles(n.obj.x + 26, n.obj.y + 20, "#f472b6", 22);
+      this.floatingTexts.push({ x: pl.x - 14, y: pl.y - 22, text: "API UNGGUN — ISTIRAHAT", color: "#f472b6", t: 1.6 });
+      this.saveCheckpoint();
+    } else {
+      const d = n.obj;
+      this.audio.playDash();
+      this.transition = {
+        t: 0, dur: 0.45, phase: "out",
+        action: () => {
+          this.loadWorld(d.to, { type: "door", index: d.toDoor }, true);
+        },
+      };
+    }
+  }
+
+  respawnAtRest() {
+    const r = this.lastRest;
+    const pl = this.player;
+    pl.hp = pl.maxHp;
+    pl.flasks = pl.maxFlasks;
+    pl.debuffs = {};
+    pl.invuln = 1.5;
+    this.state = "playing";
+    this.transition = {
+      t: 0, dur: 0.4, phase: "out",
+      action: () => { this.loadWorld(r.world, { type: "rest", index: r.idx }, false); },
+    };
+    this.cb.onStateChange?.();
+  }
+
+  resumeAfterReward() {
+    this.state = "playing";
+    this.saveCheckpoint();
+    this.cb.onStateChange?.();
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Fog of war / map
+  // ---------------------------------------------------------------------------------------------
+  rebuildMapImage() {
+    if (!this.mapCanvas) return;
+    this.mapCanvas.width = this.tw;
+    this.mapCanvas.height = this.th;
+    const mc = this.mapCanvas.getContext("2d");
+    this.mapImg = mc.createImageData(this.tw, this.th);
+    for (let y = 0; y < this.th; y++) {
+      for (let x = 0; x < this.tw; x++) {
+        if (this.disc[y * this.tw + x]) this.paintMapTile(x, y);
+      }
+    }
+    this.mapDirty = true;
+  }
+
+  paintMapTile(x, y) {
+    if (!this.mapImg) return;
+    const d = this.mapImg.data;
+    const set = (tx, ty, r, g, b) => {
+      if (tx < 0 || ty < 0 || tx >= this.tw || ty >= this.th) return;
+      const i = (ty * this.tw + tx) * 4;
+      d[i] = r; d[i + 1] = g; d[i + 2] = b; d[i + 3] = 255;
+    };
+    const v = this.grid[y * this.tw + x];
+    if (v === 2) set(x, y, 140, 160, 245);
+    else set(x, y, 40, 64, 160);
+    for (const [ox, oy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + ox, ny = y + oy;
+      if (this.tile(nx, ny) === 1 && nx >= 0 && ny >= 0 && nx < this.tw && ny < this.th) set(nx, ny, 238, 226, 238);
+    }
+  }
+
+  revealAround(force = false) {
+    const pl = this.player;
+    const px = Math.floor((pl.x + pl.w / 2) / TS);
+    const py = Math.floor((pl.y + pl.h / 2) / TS);
+    const R = 15;
+    const N = R * 2 + 1;
+    const seen = new Uint8Array(N * N);
+    const qx = [px], qy = [py];
+    seen[R * N + R] = 1;
+    let changed = false;
+    for (let h = 0; h < qx.length; h++) {
+      const x = qx[h], y = qy[h];
+      const gi = y * this.tw + x;
+      if (!this.disc[gi]) {
+        this.disc[gi] = 1;
+        this.paintMapTile(x, y);
+        changed = true;
+      }
+      for (const [ox, oy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const nx = x + ox, ny = y + oy;
+        if (Math.abs(nx - px) > R || Math.abs(ny - py) > R) continue;
+        if (this.tile(nx, ny) === 1) continue;
+        const si = (ny - py + R) * N + (nx - px + R);
+        if (seen[si]) continue;
+        seen[si] = 1;
+        qx.push(nx); qy.push(ny);
+      }
+    }
+    if (changed || force) this.mapDirty = true;
+  }
+
+  flushMapImage() {
+    if (!this.mapDirty || !this.mapImg) return;
+    this.mapCanvas.getContext("2d").putImageData(this.mapImg, 0, 0);
+    this.mapDirty = false;
+  }
+
+  isDiscovered(tx, ty) {
+    return tx >= 0 && ty >= 0 && tx < this.tw && ty < this.th && this.disc[ty * this.tw + tx] === 1;
+  }
+
+  /** draw the whole explored map (like the reference screenshots) on any canvas. No path hints. */
+  drawMapTo(canvas) {
+    if (!this.mapCanvas) return;
+    this.flushMapImage();
+    const ctx = canvas.getContext("2d");
+    const cw = canvas.width, ch = canvas.height;
+    ctx.clearRect(0, 0, cw, ch);
+    const sc = Math.min(cw / this.tw, ch / this.th);
+    const ox = (cw - this.tw * sc) / 2, oy = (ch - this.th * sc) / 2;
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(this.mapCanvas, ox, oy, this.tw * sc, this.th * sc);
+    this.drawMapMarkers(ctx, ox, oy, sc);
+  }
+
+  drawMapMarkers(ctx, ox, oy, sc) {
+    const m = Math.max(4, sc * 5);
+    for (const r of this.rests) if (this.isDiscovered(r.tx, r.ty)) { ctx.fillStyle = "#c026a3"; ctx.fillRect(ox + r.tx * sc - m, oy + r.ty * sc - m * 0.5, m * 2, m); }
+    for (const d of this.doors) if (this.isDiscovered(d.tx, d.ty)) { ctx.fillStyle = "#f59e0b"; ctx.fillRect(ox + d.tx * sc - m, oy + d.ty * sc - m * 0.5, m * 2, m); }
+    for (const c of this.chests) if (!c.opened && this.isDiscovered(Math.floor(c.x / TS), Math.floor(c.y / TS))) { ctx.fillStyle = "#38bdf8"; ctx.fillRect(ox + (c.x / TS) * sc - m * 0.4, oy + (c.y / TS) * sc - m * 0.4, m * 0.8, m * 0.8); }
+    const pl = this.player;
+    if (Math.floor(performance.now() / 350) % 2 === 0) {
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(ox + ((pl.x + pl.w / 2) / TS) * sc, oy + ((pl.y + pl.h / 2) / TS) * sc, Math.max(3, sc * 3), 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  drawMiniTo(canvas) {
+    if (!this.mapCanvas) return;
+    this.flushMapImage();
+    const ctx = canvas.getContext("2d");
+    const cw = canvas.width, ch = canvas.height;
+    ctx.clearRect(0, 0, cw, ch);
+    const sc = 3;
+    const pl = this.player;
+    const cx = (pl.x + pl.w / 2) / TS, cy = (pl.y + pl.h / 2) / TS;
+    const ox = cw / 2 - cx * sc, oy = ch / 2 - cy * sc;
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(this.mapCanvas, ox, oy, this.tw * sc, this.th * sc);
+    this.drawMapMarkers(ctx, ox, oy, sc);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Cinematic map fly-over (skippable)
+  // ---------------------------------------------------------------------------------------------
+  startCinematic() {
+    const pts = (this.wd.cine || []).map(([x, y]) => ({ x: x * TS + TS / 2, y: y * TS - 40 }));
+    if (pts.length < 2) { this.state = "playing"; return; }
+    let len = 0;
+    for (let i = 1; i < pts.length; i++) len += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    this.cine = { pts, seg: 0, segT: 0, speed: Math.max(900, Math.min(2600, len / 9)), phase: "pan", back: 0, from: null };
+    this.state = "cinematic";
+    this.bannerText = this.wd.name.toUpperCase();
+    this.bannerTimer = 3;
+  }
+
+  skipCinematic() {
+    if (this.state !== "cinematic") return;
+    this.cine = null;
+    this.state = "playing";
+    const pl = this.player;
+    this.camera.x = Math.max(0, Math.min(this.worldW - this.canvas.width, pl.x - this.canvas.width * 0.5));
+    this.camera.y = Math.max(0, Math.min(this.worldH - this.canvas.height, pl.y - this.canvas.height * 0.55));
+    this.bannerText = this.wd.name.toUpperCase();
+    this.bannerTimer = 2.4;
+    this.cb.onStateChange?.();
+  }
+
+  updateCinematic(dt) {
+    const c = this.cine;
+    if (!c) { this.state = "playing"; return; }
+    if (this.bannerTimer > 0) this.bannerTimer -= dt;
+    const W = this.canvas.width, H = this.canvas.height;
+    const clampCam = (x, y) => ({
+      x: Math.max(0, Math.min(this.worldW - W, x - W / 2)),
+      y: Math.max(0, Math.min(this.worldH - H, y - H / 2)),
+    });
+    if (c.phase === "pan") {
+      let move = c.speed * dt;
+      while (move > 0 && c.seg < c.pts.length - 1) {
+        const a = c.pts[c.seg], b = c.pts[c.seg + 1];
+        const segLen = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+        const left = segLen - c.segT;
+        if (move >= left) { move -= left; c.seg++; c.segT = 0; } else { c.segT += move; move = 0; }
+      }
+      let pos;
+      if (c.seg >= c.pts.length - 1) {
+        c.phase = "back"; c.back = 0; pos = c.pts[c.pts.length - 1]; c.from = { ...pos };
+      } else {
+        const a = c.pts[c.seg], b = c.pts[c.seg + 1];
+        const segLen = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+        const f = c.segT / segLen;
+        pos = { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f };
+      }
+      const cc = clampCam(pos.x, pos.y);
+      this.camera.x += (cc.x - this.camera.x) * Math.min(1, dt * 10);
+      this.camera.y += (cc.y - this.camera.y) * Math.min(1, dt * 10);
+    } else {
+      c.back += dt / 1.1;
+      const pl = this.player;
+      const e = c.back < 1 ? c.back * c.back * (3 - 2 * c.back) : 1;
+      const tx = pl.x + pl.w / 2, ty = pl.y + pl.h * 0.45 - H * 0.05;
+      const cc = clampCam(c.from.x + (tx - c.from.x) * e, c.from.y + (ty - c.from.y) * e);
+      this.camera.x = cc.x; this.camera.y = cc.y;
+      if (c.back >= 1) this.skipCinematic();
+    }
   }
 
   // --- Controls ---
@@ -334,7 +690,7 @@ export class AbyssEngine {
   }
 
   triggerDrop() {
-    this.dropTimer = 0.22;
+    // Dropping through a platform now needs S + Jump together (see updatePlayer). Kept as a no-op for compatibility.
   }
 
   triggerAttack() {
@@ -477,9 +833,9 @@ export class AbyssEngine {
         const tx = Math.max(80, Math.min(this.worldW - 80, cx + pl.facing * (150 + i * 110)));
         this.meteors.push({
           x: tx - pl.facing * 140,
-          y: -60 - i * 80,
+          y: pl.y - 520 - i * 80,
           tx,
-          ty: 590,
+          ty: this.groundY(tx, pl.y),
           vx: pl.facing * 260,
           vy: 740,
           radius: 115 + lv * 18,
@@ -518,7 +874,7 @@ export class AbyssEngine {
     }
     if (dmg > 0) {
       pl.hp -= dmg;
-      this.stageHitTaken = true;
+      if (this.boss && this.boss.awake && !this.boss.dead) this.bossHitTaken = true;
       this.floatingTexts.push({ x: pl.x + 10, y: pl.y - 8, text: `-${dmg}`, color: "#ef4444", t: 0.9 });
       this.audio.playHurt();
       this.addShake(0.18, 6);
@@ -548,7 +904,8 @@ export class AbyssEngine {
   damageEnemy(e, dmg, isCrit, kbX, debuff) {
     e.hp -= dmg;
     e.hitFlash = 0.14;
-    if (e !== this.boss) e.vx = kbX * (e.type === "tank" ? 0.35 : 0.75);
+    if (e === this.boss) e.awake = true;
+    if (e !== this.boss) { e.vx = kbX * (e.type === "tank" ? 0.35 : 0.75); e.kbT = 0.18; }
     this.hitStop = isCrit ? 0.045 : 0.022;
     if (isCrit) {
       this.save.critHits = (this.save.critHits || 0) + 1;
@@ -576,8 +933,8 @@ export class AbyssEngine {
     this.audio.playDeath();
     this.spawnParticles(e.x + e.w / 2, e.y + e.h / 2, "#ef4444", 16);
     const isBoss = e === this.boss;
-    const scoreGain = isBoss ? 600 + this.stage * 100 : e.score;
-    const soulGain = isBoss ? 120 + this.stage * 15 : e.souls;
+    const scoreGain = isBoss ? 600 + this.world * 150 : e.score;
+    const soulGain = isBoss ? 120 + this.world * 30 : e.souls;
     const expGain = isBoss ? 140 : e.exp;
     this.score += scoreGain;
     this.save.souls += soulGain;
@@ -589,7 +946,9 @@ export class AbyssEngine {
       this.unlockAchievement("boss_slayer");
       this.applyBuff("blood_rage");
     }
+    if (!isBoss) this.killedInWorld++;
     this.gainExp(expGain);
+    if (isBoss) this.onBossDefeated();
     this.checkMissions();
   }
 
@@ -688,8 +1047,102 @@ export class AbyssEngine {
     return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // Tile physics
+  // ---------------------------------------------------------------------------------------------
+  groundY(x, fromY) {
+    const tx = Math.floor(x / TS);
+    let ty = Math.max(0, Math.floor(fromY / TS));
+    for (let i = 0; i < 80 && ty < this.th; i++, ty++) {
+      const v = this.tile(tx, ty);
+      if (v === 1 || v === 2) return ty * TS;
+    }
+    return fromY + 500;
+  }
+
+  /** row of the one-way platform the body stands on, or -1 (solid ground under any foot tile => no drop) */
+  platformRowUnder(b) {
+    const ty = Math.floor((b.y + b.h + 1) / TS);
+    const x0 = Math.floor(b.x / TS), x1 = Math.floor((b.x + b.w - 0.01) / TS);
+    let plat = false;
+    for (let tx = x0; tx <= x1; tx++) {
+      const v = this.tile(tx, ty);
+      if (v === 1) return -1;
+      if (v === 2) plat = true;
+    }
+    return plat ? ty : -1;
+  }
+
+  hasLOS(ax, ay, bx, by) {
+    const dist = Math.hypot(bx - ax, by - ay);
+    const n = Math.ceil(dist / 14);
+    for (let i = 1; i < n; i++) {
+      const f = i / n;
+      if (this.tile(Math.floor((ax + (bx - ax) * f) / TS), Math.floor((ay + (by - ay) * f) / TS)) === 1) return false;
+    }
+    return true;
+  }
+
+  pushX(b) {
+    const right = b.vx > 0;
+    const y0 = Math.floor(b.y / TS), y1 = Math.floor((b.y + b.h - 0.01) / TS);
+    const tx = right ? Math.floor((b.x + b.w - 0.01) / TS) : Math.floor(b.x / TS);
+    for (let ty = y0; ty <= y1; ty++) {
+      if (this.tile(tx, ty) === 1) {
+        b.x = right ? tx * TS - b.w : (tx + 1) * TS;
+        return right ? 1 : -1;
+      }
+    }
+    return 0;
+  }
+
+  pushY(b, prevBottom, dropRow) {
+    const x0 = Math.floor(b.x / TS), x1 = Math.floor((b.x + b.w - 0.01) / TS);
+    if (b.vy >= 0) {
+      const ty = Math.floor((b.y + b.h - 0.001) / TS);
+      for (let tx = x0; tx <= x1; tx++) {
+        const v = this.tile(tx, ty);
+        if (v === 1 || (v === 2 && ty !== dropRow && prevBottom <= ty * TS + 1)) {
+          if (b.y + b.h > ty * TS) { b.y = ty * TS - b.h; return 1; }
+        }
+      }
+    } else {
+      const ty = Math.floor(b.y / TS);
+      for (let tx = x0; tx <= x1; tx++) {
+        if (this.tile(tx, ty) === 1) { b.y = (ty + 1) * TS; return -1; }
+      }
+    }
+    return 0;
+  }
+
+  /** axis-separated, sub-stepped movement against the tile grid (solid + one-way platforms) */
+  moveBody(b, dt, dropRow = false) {
+    const sp = Math.max(Math.abs(b.vx), Math.abs(b.vy)) * dt;
+    const n = Math.max(1, Math.ceil(sp / 10));
+    const s = dt / n;
+    let hitX = 0, hitY = 0, ground = false;
+    for (let i = 0; i < n; i++) {
+      b.x += b.vx * s;
+      if (b.vx !== 0) { const r = this.pushX(b); if (r) { hitX = r; b.vx = 0; } }
+      const prevBottom = b.y + b.h;
+      b.y += b.vy * s;
+      const r = this.pushY(b, prevBottom, dropRow);
+      if (r === 1) { ground = true; b.vy = 0; hitY = 1; } else if (r === -1) { b.vy = 0; hitY = -1; }
+    }
+    return { hitX, hitY, ground };
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Main update
+  // ---------------------------------------------------------------------------------------------
   update(dt) {
+    if (this.state === "cinematic") {
+      this.time += dt;
+      this.updateCinematic(dt);
+      return;
+    }
     if (this.state !== "playing") return;
+    if (this.transition) { this.updateTransition(dt); return; }
     if (this.hitStop > 0) {
       this.hitStop -= dt;
       return;
@@ -706,37 +1159,53 @@ export class AbyssEngine {
     this.updateMeteors(dt);
     this.updateEffects(dt);
 
-    // Check gate unlock
-    const aliveEnemies = this.enemies.filter((e) => !e.dead).length + (this.boss && !this.boss.dead ? 1 : 0);
-    if (aliveEnemies === 0 && !this.gate.open) {
-      this.gate.open = true;
-      this.audio.playLevelUp();
-      if (!this.stageHitTaken) {
-        this.save.hitlessClears++;
-        this.unlockAchievement("untouchable");
-        this.checkMissions();
-      }
-    }
+    this.discTimer -= dt;
+    if (this.discTimer <= 0) { this.discTimer = 0.12; this.revealAround(); }
+    const near = this.nearbyInteract();
+    this.prompt = near;
 
-    // Enter open gate
-    if (this.gate.open && this.rectsOverlap(this.player.x, this.player.y, this.player.w, this.player.h, this.gate.x, this.gate.y, this.gate.w, this.gate.h)) {
-      this.score += 150 + this.stage * 35;
-      if (this.stage >= 10) {
-        this.unlockAchievement("abyss_conqueror");
-        this.save.bestScore = Math.max(this.save.bestScore, this.score);
-        this.cb.onSave?.();
-        this.state = "victory";
-        this.cb.onRunEnd?.(true);
-        return;
-      }
+    // Camera smooth follow (both axes)
+    const pl = this.player;
+    const W = this.canvas.width, H = this.canvas.height;
+    const tx = Math.max(0, Math.min(this.worldW - W, pl.x + pl.w / 2 - W / 2 + pl.facing * 50));
+    const ty = Math.max(0, Math.min(this.worldH - H, pl.y + pl.h / 2 - H * 0.56));
+    this.camera.x += (tx - this.camera.x) * Math.min(1, dt * 8);
+    this.camera.y += (ty - this.camera.y) * Math.min(1, dt * 6);
+  }
+
+  updateTransition(dt) {
+    const tr = this.transition;
+    this.time += dt;
+    tr.t += dt;
+    if (tr.phase === "out" && tr.t >= tr.dur) {
+      tr.action();
+      tr.phase = "in";
+      tr.t = 0;
+    } else if (tr.phase === "in" && tr.t >= tr.dur) {
+      this.transition = null;
+    }
+    if (this.bannerTimer > 0) this.bannerTimer -= dt;
+  }
+
+  onBossDefeated() {
+    const e = this.explore();
+    e.bosses[this.world] = true;
+    if (!this.bossHitTaken) {
+      this.save.hitlessClears++;
+      this.unlockAchievement("untouchable");
+      this.checkMissions();
+    }
+    this.audio.startBgm("combat");
+    if (this.world === FINAL_WORLD) {
+      this.unlockAchievement("abyss_conqueror");
+      this.save.bestScore = Math.max(this.save.bestScore, this.score);
+      this.cb.onSave?.();
+      this.state = "victory";
+      this.cb.onRunEnd?.(true);
+    } else {
       this.state = "reward";
       this.cb.onRewardOpen?.(this.generateRewards());
-      return;
     }
-
-    // Camera smooth follow
-    const targetCamX = Math.max(0, Math.min(this.worldW - this.canvas.width, this.player.x - this.canvas.width * 0.38));
-    this.camera.x += (targetCamX - this.camera.x) * Math.min(1, dt * 9);
   }
 
   updatePlayer(dt) {
@@ -755,7 +1224,6 @@ export class AbyssEngine {
     if (this.dropTimer > 0) this.dropTimer -= dt;
     for (let i = 0; i < 3; i++) if (pl.skillCds[i] > 0) pl.skillCds[i] = Math.max(0, pl.skillCds[i] - dt);
 
-    // Buffs & Debuffs
     for (const k of Object.keys(pl.buffs)) {
       pl.buffs[k] -= dt;
       if (pl.buffs[k] <= 0) delete pl.buffs[k];
@@ -771,12 +1239,11 @@ export class AbyssEngine {
       if (d.t <= 0) delete pl.debuffs[k];
     }
 
-    // Horizontal input (WASD by code + Arrow keys + Touch joystick)
     let move = this.touch.moveX;
     if (this.keys.has("KeyA") || this.keys.has("ArrowLeft")) move -= 1;
     if (this.keys.has("KeyD") || this.keys.has("ArrowRight")) move += 1;
     move = Math.max(-1, Math.min(1, move));
-    if (this.keys.has("KeyS") || this.keys.has("ArrowDown") || this.touch.moveY > 0.6) this.dropTimer = 0.16;
+    const downHeld = this.keys.has("KeyS") || this.keys.has("ArrowDown") || this.touch.moveY > 0.6;
 
     if (pl.dashTimer > 0) {
       pl.dashTimer -= dt;
@@ -786,17 +1253,31 @@ export class AbyssEngine {
         pl.facing = move > 0 ? 1 : -1;
         pl.vx = move * st.speed;
       } else {
-        pl.vx *= Math.pow(0.001, dt);
+        pl.vx *= Math.pow(pl.grounded ? 1e-7 : 1e-5, dt);
       }
       pl.vy += GRAVITY * dt;
+      if (pl.vy > 1100) pl.vy = 1100;
     }
 
-    // Coyote time & Double Jump
     if (pl.grounded) {
       pl.coyote = 0.11;
       pl.jumpsLeft = 2;
     } else {
       pl.coyote -= dt;
+    }
+
+    // S + Jump while standing on a one-way platform: fall through ONLY that platform (lands on the next one below)
+    if (this.jumpBuffer > 0 && downHeld && pl.grounded) {
+      const row = this.platformRowUnder(pl);
+      if (row >= 0) {
+        this.jumpBuffer = 0;
+        pl.dropRow = row;
+        pl.dropT = 0.7;
+        pl.grounded = false;
+        pl.coyote = 0;
+        pl.vy = Math.max(pl.vy, 80);
+        this.spawnParticles(pl.x + pl.w / 2, pl.y + pl.h, "#94a3b8", 4);
+      }
     }
 
     if (this.jumpBuffer > 0 && (pl.coyote > 0 || pl.jumpsLeft > 0)) {
@@ -810,50 +1291,61 @@ export class AbyssEngine {
       this.spawnParticles(pl.x + pl.w / 2, pl.y + pl.h, isDouble ? "#fbbf24" : "#94a3b8", 6);
     }
 
-    const prevBottom = pl.y + pl.h;
-    pl.x = Math.max(10, Math.min(this.worldW - pl.w - 10, pl.x + pl.vx * dt));
-    pl.y += pl.vy * dt;
-    pl.grounded = false;
-
-    for (const p of this.platforms) {
-      if (pl.x + pl.w > p.x && pl.x < p.x + p.w) {
-        if (p.oneWay && this.dropTimer > 0) continue;
-        if (pl.vy >= 0 && prevBottom <= p.y + 10 && pl.y + pl.h >= p.y) {
-          pl.y = p.y - pl.h;
-          pl.vy = 0;
-          pl.grounded = true;
-        }
-      }
+    if (pl.dropRow === undefined) pl.dropRow = -1;
+    if (pl.dropRow >= 0) {
+      pl.dropT -= dt;
+      // once the body is fully below that platform (or time ran out) normal landing rules apply again
+      if (pl.y + pl.h > (pl.dropRow + 1) * TS + 2 || pl.dropT <= 0) pl.dropRow = -1;
     }
+    const r = this.moveBody(pl, dt, pl.dropRow >= 0 ? pl.dropRow : false);
+    pl.grounded = r.ground;
 
-    // Hazards
     for (const h of this.hazards) {
       if (this.rectsOverlap(pl.x, pl.y, pl.w, pl.h, h.x, h.y, h.w, h.h)) {
         this.damagePlayer(8, h.type);
       }
     }
 
-    // Chests
     for (const ch of this.chests) {
       if (!ch.opened && this.rectsOverlap(pl.x, pl.y, pl.w, pl.h, ch.x, ch.y, ch.w, ch.h)) {
         ch.opened = true;
+        const e = this.explore();
+        (e.chests[this.world] = e.chests[this.world] || []).push(ch.id);
         this.save.souls += 35;
         this.score += 100;
         this.applyBuff("demonic_haste");
         this.audio.playLevelUp();
         this.spawnParticles(ch.x + 18, ch.y, "#fbbf24", 14);
+        this.state = "reward";
+        this.cb.onRewardOpen?.(this.generateRewards());
+        break;
       }
     }
   }
 
+  ledgeAhead(e) {
+    const ax = e.vx > 0 ? e.x + e.w + 6 : e.x - 6;
+    const tx = Math.floor(ax / TS);
+    const fy = Math.floor((e.y + e.h + 4) / TS);
+    for (let i = 0; i < 3; i++) {
+      const v = this.tile(tx, fy + i);
+      if (v === 1 || v === 2) return false;
+    }
+    return true;
+  }
+
   updateEnemies(dt) {
     const pl = this.player;
+    const pcx = pl.x + pl.w / 2, pcy = pl.y + pl.h / 2;
     for (const e of this.enemies) {
       if (e.dead) continue;
+      let ecx = e.x + e.w / 2, ecy = e.y + e.h / 2;
+      if (Math.abs(ecx - pcx) > 1300 || Math.abs(ecy - pcy) > 900) continue; // far away: dormant
       if (e.hitFlash > 0) e.hitFlash -= dt;
       if (e.cd > 0) e.cd -= dt;
+      if (e.kbT > 0) e.kbT -= dt;
+      if (e.jumpCd > 0) e.jumpCd -= dt;
 
-      // Debuff DoTs
       let stunned = false;
       for (const k of Object.keys(e.debuffs)) {
         const d = e.debuffs[k];
@@ -866,21 +1358,29 @@ export class AbyssEngine {
         }
         if (d.t <= 0) delete e.debuffs[k];
       }
-      if (stunned || e.dead) continue;
+      if (e.dead) continue;
 
-      const dx = pl.x + pl.w / 2 - (e.x + e.w / 2);
-      const dy = pl.y + pl.h / 2 - (e.y + e.h / 2);
+      const dx = pcx - ecx;
+      const dy = pcy - ecy;
       const dist = Math.hypot(dx, dy);
-      e.facing = dx >= 0 ? 1 : -1;
+      e.losT -= dt;
+      if (e.losT <= 0) {
+        e.losT = 0.15;
+        e.los = dist < e.aggro * 1.35 && this.hasLOS(ecx, ecy, pcx, pcy);
+      }
+      const aggro = !stunned && e.los && dist < (e.state === "chase" ? e.aggro * 1.3 : e.aggro);
+      e.state = aggro ? "chase" : "patrol";
 
-      if (e.windup > 0) {
+      if (stunned) {
+        e.vx *= 0.85;
+      } else if (e.windup > 0) {
         e.windup -= dt;
         e.vx *= 0.85;
         if (e.windup <= 0) {
           if (e.type === "archer" || e.type === "mage") {
             const ang = Math.atan2(dy, dx);
             this.projectiles.push({
-              fromPlayer: false, x: e.x + e.w / 2, y: e.y + e.h / 2,
+              fromPlayer: false, x: ecx, y: ecy,
               vx: Math.cos(ang) * 320, vy: Math.sin(ang) * 320,
               r: 6, dmg: e.dmg, color: e.type === "mage" ? "#f472b6" : "#a3e635", life: 2.2, gravity: 0,
             });
@@ -889,35 +1389,68 @@ export class AbyssEngine {
           }
           e.cd = e.cooldown;
         }
-      } else if (dist < e.aggro) {
+      } else if (aggro) {
+        e.facing = dx >= 0 ? 1 : -1;
         if (dist <= e.range && e.cd <= 0) {
           e.windup = e.type === "tank" ? 0.5 : 0.32;
         } else if (e.flies) {
           e.vx = (dx / (dist || 1)) * e.speed;
           e.vy = (dy / (dist || 1)) * e.speed;
-        } else {
-          const keepDist = (e.type === "archer" || e.type === "mage") && dist < 170 ? -1 : 1;
-          e.vx = e.facing * e.speed * keepDist;
+        } else if (e.kbT <= 0) {
+          const keep = (e.type === "archer" || e.type === "mage") && dist < 170 ? -1 : 1;
+          const near = (e.type === "archer" || e.type === "mage") && dist < e.range * 0.85 && dist > 170;
+          e.vx = near ? 0 : e.facing * e.speed * keep;
         }
       } else {
-        // Patrol
-        if (Math.abs(e.x - e.patrolOrigin) > 90) e.facing = e.x > e.patrolOrigin ? -1 : 1;
-        e.vx = e.facing * e.speed * 0.4;
+        if (e.flies) {
+          if (e.kbT <= 0) { e.vx = e.facing * e.speed * 0.3; e.vy = Math.sin(this.time * 1.6 + e.patrolOrigin) * 22; }
+        } else if (e.kbT <= 0) {
+          if (Math.abs(e.x - e.patrolOrigin) > 90) e.facing = e.x > e.patrolOrigin ? -1 : 1;
+          e.vx = e.facing * e.speed * 0.4;
+        }
       }
 
-      if (!e.flies) e.vy += GRAVITY * dt;
-      e.x = Math.max(20, Math.min(this.worldW - e.w - 20, e.x + e.vx * dt));
-      e.y += e.vy * dt;
-      if (!e.flies && e.y + e.h >= 600) {
-        e.y = 600 - e.h;
-        e.vy = 0;
+      if (!e.flies) {
+        if (e.grounded && e.vx !== 0 && e.kbT <= 0 && this.ledgeAhead(e)) {
+          if (aggro) e.vx = 0;
+          else { e.facing = -e.facing; e.patrolOrigin = e.x; e.vx = 0; }
+        }
+        e.vy += GRAVITY * dt;
+        if (e.vy > 1000) e.vy = 1000;
       }
+      const r = this.moveBody(e, dt, false);
+      e.grounded = r.ground;
+      if (r.hitX) {
+        if (e.flies) e.facing = -r.hitX;
+        else if (aggro && e.grounded && e.jumpCd <= 0) { e.vy = -470; e.jumpCd = 0.8; }
+        else if (!aggro) { e.facing = -r.hitX; e.patrolOrigin = e.x; }
+      }
+      if (e.flies && r.hitY) e.vy = -r.hitY * 30;
+      if (!aggro && !e.flies && !e.kbT) e.vx *= 1;
     }
   }
 
   updateBoss(dt) {
     const b = this.boss;
     if (!b || b.dead) return;
+    const pl = this.player;
+    const pcx = pl.x + pl.w / 2;
+    const inArena = pcx > b.ax0 - 380 && pcx < b.ax1 + 380 && Math.abs(pl.y + pl.h - b.floorY) < 420;
+    if (!b.awake) {
+      if (inArena && this.hasLOS(b.x + b.w / 2, b.y + b.h / 2, pcx, pl.y + pl.h / 2)) {
+        b.awake = true;
+        this.bossHitTaken = false;
+        this.bannerText = `${b.name.id} — ${b.title.id}`;
+        this.bannerTimer = 3.2;
+        this.audio.startBgm("boss");
+      }
+      return;
+    }
+    if (Math.abs(pcx - (b.ax0 + b.ax1) / 2) > (b.ax1 - b.ax0) / 2 + 1100 || Math.abs(pl.y - b.floorY) > 900) {
+      b.awake = false; b.hp = b.maxHp; b.phase = 1; b.windup = 0; b.telegraphText = "";
+      this.audio.startBgm("combat");
+      return;
+    }
     if (b.hitFlash > 0) b.hitFlash -= dt;
     if (b.cd > 0) b.cd -= dt;
 
@@ -929,19 +1462,17 @@ export class AbyssEngine {
       this.audio.playExplosion();
     }
 
-    const pl = this.player;
-    const dx = pl.x - b.x;
+    const dx = pcx - (b.x + b.w / 2);
     b.facing = dx >= 0 ? 1 : -1;
+    const sameLevel = Math.abs(pl.y + pl.h - b.floorY) < 110;
 
     if (b.windup > 0) {
       b.windup -= dt;
       if (b.windup <= 0) {
         if (b.pattern === 0) {
-          // Charge cleave
           b.vx = b.facing * (b.phase === 2 ? 520 : 380);
-          if (Math.abs(dx) < 130 && Math.abs(pl.y - b.y) < 90) this.damagePlayer(b.dmg, "bleed");
+          if (Math.abs(dx) < 130 && sameLevel) this.damagePlayer(b.dmg, "bleed");
         } else if (b.pattern === 1) {
-          // Radial orb volley
           const count = b.phase === 2 ? 7 : 5;
           for (let i = 0; i < count; i++) {
             const ang = -Math.PI + (i / (count - 1)) * Math.PI;
@@ -952,10 +1483,9 @@ export class AbyssEngine {
             });
           }
         } else {
-          // Ground slam shockwave
           this.addShake(0.25, 8);
-          this.spawnParticles(b.x + b.w / 2, 595, "#fbbf24", 18);
-          if (Math.abs(dx) < 200 && pl.grounded) this.damagePlayer(Math.round(b.dmg * 1.1), "stun");
+          this.spawnParticles(b.x + b.w / 2, b.floorY - 5, "#fbbf24", 18);
+          if (Math.abs(dx) < 200 && pl.grounded && sameLevel) this.damagePlayer(Math.round(b.dmg * 1.1), "stun");
         }
         b.telegraphText = "";
         b.cd = b.phase === 2 ? 1.2 : 1.75;
@@ -968,7 +1498,8 @@ export class AbyssEngine {
       b.vx += (b.facing * (b.phase === 2 ? 140 : 95) - b.vx) * Math.min(1, dt * 4);
     }
 
-    b.x = Math.max(40, Math.min(this.worldW - b.w - 40, b.x + b.vx * dt));
+    b.x = Math.max(b.ax0, Math.min(b.ax1 - b.w, b.x + b.vx * dt));
+    b.y = b.floorY - b.h;
     b.vx *= Math.pow(0.15, dt);
   }
 
@@ -982,7 +1513,7 @@ export class AbyssEngine {
       p.x += p.vx * dt;
       p.y += p.vy * dt;
 
-      let hit = p.life <= 0 || p.y >= 600;
+      let hit = p.life <= 0 || this.tile(Math.floor(p.x / TS), Math.floor(p.y / TS)) === 1;
       if (p.fromPlayer) {
         for (const e of targets) {
           if (e.dead) continue;
@@ -1042,15 +1573,7 @@ export class AbyssEngine {
     const pl = this.player;
     if (pl && pl.dashTimer > 0) {
       if (this.afterimages.length < 14 && Math.floor(this.time * 60) % 2 === 0) {
-        this.afterimages.push({
-          x: pl.x,
-          y: pl.y,
-          w: pl.w,
-          h: pl.h,
-          facing: pl.facing,
-          t: 0.22,
-          maxT: 0.22,
-        });
+        this.afterimages.push({ x: pl.x, y: pl.y, w: pl.w, h: pl.h, facing: pl.facing, t: 0.22, maxT: 0.22 });
       }
     }
     for (let i = this.afterimages.length - 1; i >= 0; i--) {
@@ -1066,9 +1589,9 @@ export class AbyssEngine {
     for (const m of this.ambientMotes) {
       m.y += m.speedY * dt;
       m.x += Math.sin(this.time * 1.2 + m.phase) * 12 * dt + m.speedX * dt;
-      if (m.y < 10) m.y = 640;
-      if (m.x < 0) m.x = this.worldW;
-      if (m.x > this.worldW) m.x = 0;
+      if (m.y < -10) m.y = 730;
+      if (m.x < 0) m.x += 1280;
+      if (m.x > 1280) m.x -= 1280;
     }
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
@@ -1109,7 +1632,7 @@ export class AbyssEngine {
     const ctx = this.ctx;
     const W = this.canvas.width;
     const H = this.canvas.height;
-    const biome = this.getBiome(this.stage);
+    const biome = this.getBiome();
     const t = this.time || 0;
 
     ctx.save();
@@ -1202,106 +1725,132 @@ export class AbyssEngine {
     // Camera + Screen Shake
     const sx = this.shakeTime > 0 ? Math.round((Math.random() - 0.5) * this.shakeMag * 2) : 0;
     const sy = this.shakeTime > 0 ? Math.round((Math.random() - 0.5) * this.shakeMag * 2) : 0;
-    ctx.translate(-Math.round(this.camera.x) + sx, sy);
+    const camX = Math.round(this.camera.x), camY = Math.round(this.camera.y);
+    const cx0 = camX - 100, cx1 = camX + W + 100, cy0 = camY - 100, cy1 = camY + H + 100;
+    ctx.translate(-camX + sx, -camY + sy);
 
-    // 4. Floating Ambient Dust Motes / Light Spores
+    // 4. Floating ambient motes (anchored to the screen with parallax)
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
     for (const m of this.ambientMotes) {
       const pulse = 0.25 + 0.35 * Math.sin(t * 2.4 + m.phase);
       ctx.fillStyle = biome.moonColor || "#38bdf8";
       ctx.globalAlpha = pulse;
-      ctx.fillRect(Math.round(m.x), Math.round(m.y), m.size, m.size);
+      const mx = camX + ((((m.x - camX * 0.35) % 1280) + 1280) % 1280);
+      const my = camY + ((((m.y - camY * 0.35) % 720) + 720) % 720);
+      ctx.fillRect(Math.round(mx), Math.round(my), m.size, m.size);
     }
     ctx.restore();
 
-    // 5. Crisp Pixel Stone Brick Platforms + Hanging Chains + Moss + Candles
+    // 5. Tiles (solid rock with exposed edges + one-way ledges)
     const brickCol = biome.tileBrick || "#182138";
     const mossCol = biome.mossColor || "#235c5c";
     const mossLight = biome.mossLight || "#37857e";
-    for (let pi = 0; pi < this.platforms.length; pi++) {
-      const p = this.platforms[pi];
-      const px = Math.round(p.x);
-      const py = Math.round(p.y);
-      const pw = Math.round(p.w);
-      const ph = Math.round(p.h);
-
-      // Hanging pixel iron chain on elevated platforms
-      if (p.oneWay && pi % 2 === 1) {
-        const chainX = px + 28;
-        for (let cy = py + ph; cy < 620; cy += 14) {
-          ctx.fillStyle = "#1e293b";
-          ctx.fillRect(chainX - 2, cy, 10, 12);
-          ctx.fillStyle = "#64748b";
-          ctx.fillRect(chainX, cy + 2, 6, 8);
-          ctx.fillStyle = biome.skyBottom;
-          ctx.fillRect(chainX + 2, cy + 4, 2, 4);
+    const tx0 = Math.max(0, Math.floor(camX / TS)), tx1 = Math.min(this.tw - 1, Math.floor((camX + W) / TS));
+    const ty0 = Math.max(0, Math.floor(camY / TS)), ty1 = Math.min(this.th - 1, Math.floor((camY + H) / TS));
+    for (let ty = ty0; ty <= ty1; ty++) {
+      for (let tx = tx0; tx <= tx1; tx++) {
+        const v = this.grid[ty * this.tw + tx];
+        if (v === 0) continue;
+        const px = tx * TS, py = ty * TS;
+        const hh = hash2(tx, ty);
+        if (v === 2) {
+          ctx.fillStyle = "#05070e";
+          ctx.fillRect(px, py, TS, 12);
+          ctx.fillStyle = biome.tileBody;
+          ctx.fillRect(px, py + 2, TS, 8);
+          ctx.fillStyle = biome.tileTop;
+          ctx.fillRect(px, py, TS, 5);
+          ctx.fillStyle = "rgba(255,255,255,0.18)";
+          ctx.fillRect(px + 3, py, TS - 8, 2);
+          if (this.tile(tx - 1, ty) !== 2) { ctx.fillStyle = "#1e293b"; ctx.fillRect(px + 2, py + 10, 4, 10); }
+          if (this.tile(tx + 1, ty) !== 2) { ctx.fillStyle = "#1e293b"; ctx.fillRect(px + TS - 6, py + 10, 4, 10); }
+          continue;
         }
-      }
-
-      // Main dark obsidian stone body
-      ctx.fillStyle = biome.tileBody;
-      ctx.fillRect(px, py, pw, ph);
-
-      // Crisp pixel stone bricks inside body
-      ctx.fillStyle = brickCol;
-      for (let by = py + 10; by < py + ph - 4; by += 14) {
-        const shift = ((by - py) / 14) % 2 === 0 ? 0 : 14;
-        for (let bx = px + 4 + shift; bx < px + pw - 16; bx += 28) {
-          ctx.fillRect(bx, by, 22, 10);
+        const up = this.tile(tx, ty - 1) !== 1, dn = this.tile(tx, ty + 1) !== 1;
+        const lf = this.tile(tx - 1, ty) !== 1, rt = this.tile(tx + 1, ty) !== 1;
+        ctx.fillStyle = biome.tileBody;
+        ctx.fillRect(px, py, TS, TS);
+        if (!(up || dn || lf || rt)) {
+          if ((hh & 7) < 2) { ctx.fillStyle = brickCol; ctx.fillRect(px + 4, py + 5, 20, 9); ctx.fillRect(px + 12, py + 18, 16, 8); }
+          continue;
         }
-      }
-
-      // Highlighted stone cap tiles on top edge
-      ctx.fillStyle = biome.tileTop;
-      ctx.fillRect(px, py, pw, 8);
-      ctx.fillStyle = "rgba(255,255,255,0.16)";
-      for (let tx = px + 4; tx < px + pw - 12; tx += 24) {
-        ctx.fillRect(tx, py, 18, 3);
-      }
-
-      // Dark pixel outline on top/sides
-      ctx.fillStyle = "#05070e";
-      ctx.fillRect(px, py, pw, 2);
-      ctx.fillRect(px, py + 8, pw, 2);
-
-      // Hanging teal/emerald pixel moss clusters on edges
-      if (pw >= 120) {
-        for (let mx = px + 18; mx < px + pw - 36; mx += 96) {
-          ctx.fillStyle = mossCol;
-          ctx.fillRect(mx, py + 6, 18, 8);
-          ctx.fillRect(mx + 4, py + 14, 10, 6);
-          ctx.fillStyle = mossLight;
-          ctx.fillRect(mx + 2, py + 6, 12, 4);
+        ctx.fillStyle = brickCol;
+        const sh = hh & 1 ? 0 : 6;
+        ctx.fillRect(px + 3 + sh, py + 4, 20, 10);
+        ctx.fillRect(px + 3, py + 18, 18 + sh, 10);
+        if (up) {
+          ctx.fillStyle = biome.tileTop;
+          ctx.fillRect(px, py, TS, 7);
+          ctx.fillStyle = "rgba(255,255,255,0.16)";
+          ctx.fillRect(px + 3, py, TS - 9, 3);
+          ctx.fillStyle = "#05070e";
+          ctx.fillRect(px, py, TS, 2);
+          if (hh % 5 === 0) {
+            ctx.fillStyle = mossCol; ctx.fillRect(px + 4, py + 6, 18, 7);
+            ctx.fillStyle = mossLight; ctx.fillRect(px + 6, py + 6, 11, 3);
+          }
         }
-      }
-
-      // Flickering pixel candles with warm golden light halo + emerald wall torch + teal ground mist!
-      if (pw >= 140) {
-        const candleX = px + Math.floor(pw * 0.22);
-        const candleY = py - 24;
-        const flicker = 0.85 + 0.15 * Math.sin(t * 14 + pi * 2.1);
-        this.drawGlow(ctx, candleX + 7, candleY + 6, 52 * flicker, "#f59e0b", 0.38);
-        ctx.drawImage(this.sprites.candle, candleX, candleY, 15, 24);
-
-        // Emerald-teal gothic wall torch on right side of wider platforms
-        if (pw >= 240) {
-          const torchX = px + Math.floor(pw * 0.78);
-          const torchY = py - 34;
-          const tFlicker = 0.86 + 0.14 * Math.sin(t * 11 + pi * 1.7);
-          this.drawGlow(ctx, torchX + 4, torchY + 6, 74 * tFlicker, "#2dd4bf", 0.34);
-          ctx.fillStyle = "#1e293b";
-          ctx.fillRect(torchX + 2, torchY + 12, 5, 22);
-          ctx.fillStyle = "#10b981";
-          ctx.fillRect(torchX, torchY + 2, 9, 11);
-          ctx.fillStyle = "#a7f3d0";
-          ctx.fillRect(torchX + 2, torchY + 4, 5, 6);
+        if (dn) {
+          ctx.fillStyle = "#05070e";
+          ctx.fillRect(px, py + TS - 4, TS, 4);
+          if (hh % 4 === 0) { ctx.fillRect(px + 10, py + TS - 4, 8, 9); ctx.fillRect(px + 12, py + TS + 4, 4, 5); }
+          if (hh % 9 === 0) { ctx.fillStyle = mossCol; ctx.fillRect(px + 14, py + TS - 2, 6, 12); }
         }
-
-        // Volumetric drifting teal mist hovering along platform surface
-        const mistX = px + pw * 0.5 + Math.sin(t * 0.7 + pi) * 18;
-        this.drawGlow(ctx, mistX, py - 4, Math.min(130, pw * 0.45), "#14b8a6", 0.14);
+        if (lf) { ctx.fillStyle = "#05070e"; ctx.fillRect(px, py, 3, TS); }
+        if (rt) { ctx.fillStyle = "#05070e"; ctx.fillRect(px + TS - 3, py, 3, TS); }
       }
+    }
+
+    // 5b. Decor: candles + emerald torches
+    for (let i = 0; i < this.decor.length; i++) {
+      const d = this.decor[i];
+      if (d.x < cx0 || d.x > cx1 || d.y < cy0 || d.y > cy1) continue;
+      if (d.kind === "candle") {
+        const fl = 0.85 + 0.15 * Math.sin(t * 14 + i * 2.1);
+        this.drawGlow(ctx, d.x, d.y - 18, 52 * fl, "#f59e0b", 0.38);
+        ctx.drawImage(this.sprites.candle, Math.round(d.x - 7), Math.round(d.y - 24), 15, 24);
+      } else {
+        const fl = 0.86 + 0.14 * Math.sin(t * 11 + i * 1.7);
+        this.drawGlow(ctx, d.x, d.y - 34, 74 * fl, "#2dd4bf", 0.34);
+        ctx.fillStyle = "#1e293b"; ctx.fillRect(d.x - 2, d.y - 24, 5, 24);
+        ctx.fillStyle = "#10b981"; ctx.fillRect(d.x - 5, d.y - 36, 11, 12);
+        ctx.fillStyle = "#a7f3d0"; ctx.fillRect(d.x - 3, d.y - 34, 7, 7);
+      }
+    }
+
+    // 5c. Bonfires (rest points)
+    for (const r of this.rests) {
+      if (r.x < cx0 || r.x > cx1 || r.y < cy0 || r.y > cy1) continue;
+      const cx = r.x + r.w / 2, by = r.y + r.h;
+      const pulse = 0.85 + 0.15 * Math.sin(t * 6 + r.id);
+      this.drawGlow(ctx, cx, by - 22, 110 * pulse, "#f472b6", 0.5);
+      ctx.fillStyle = "#2a1810"; ctx.fillRect(cx - 24, by - 8, 48, 8);
+      ctx.fillStyle = "#5a3a22"; ctx.fillRect(cx - 18, by - 15, 36, 7);
+      const fcols = ["#be185d", "#ec4899", "#f9a8d4", "#ffffff"];
+      for (let i = 0; i < 4; i++) {
+        const h = 30 - i * 6 + Math.sin(t * 9 + i * 2 + r.id) * 6;
+        ctx.fillStyle = fcols[i];
+        ctx.fillRect(cx - 12 + i * 2, by - 15 - h, 24 - i * 4, h);
+      }
+    }
+
+    // 5d. World doors (always open, no markers pointing towards them)
+    for (const d of this.doors) {
+      if (d.x < cx0 || d.x > cx1 || d.y < cy0 || d.y > cy1) continue;
+      const acc = BIOMES[WORLDS[d.to].biome].accent;
+      const pulse = 0.85 + 0.15 * Math.sin(t * 4 + d.id);
+      this.drawGlow(ctx, d.x + d.w / 2, d.y + d.h / 2, 120 * pulse, acc, 0.5);
+      ctx.fillStyle = "#05070e"; ctx.fillRect(d.x - 6, d.y - 8, d.w + 12, d.h + 8);
+      ctx.fillStyle = "#334155"; ctx.fillRect(d.x, d.y, d.w, d.h);
+      ctx.fillStyle = "#0b1020"; ctx.fillRect(d.x + 8, d.y + 10, d.w - 16, d.h - 10);
+      const g = ctx.createLinearGradient(0, d.y, 0, d.y + d.h);
+      g.addColorStop(0, "#ffffff"); g.addColorStop(0.35, acc); g.addColorStop(1, "#0b1020");
+      ctx.fillStyle = g; ctx.globalAlpha = 0.85;
+      ctx.fillRect(d.x + 12, d.y + 14, d.w - 24, d.h - 14);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = acc; ctx.lineWidth = 3; ctx.strokeRect(d.x, d.y, d.w, d.h);
+      ctx.fillStyle = "#94a3b8"; ctx.fillRect(d.x - 8, d.y + d.h - 6, d.w + 16, 6);
     }
 
     // 6. Glowing Pixel Hazards
@@ -1317,30 +1866,6 @@ export class AbyssEngine {
         ctx.fillRect(x + 5, h.y + 1, 2, 4);
       }
     }
-
-    // 7. Ornate Glowing Exit Gate
-    const g = this.gate;
-    if (g.open) {
-      const pulse = 0.85 + 0.15 * Math.sin(t * 6);
-      this.drawGlow(ctx, g.x + g.w / 2, g.y + g.h / 2, 95 * pulse, "#38bdf8", 0.55);
-    }
-    ctx.fillStyle = "#090d1a";
-    ctx.fillRect(g.x - 4, g.y - 6, g.w + 8, g.h + 6);
-    ctx.fillStyle = "#334155";
-    ctx.fillRect(g.x, g.y, g.w, g.h);
-    ctx.fillStyle = "#0f172a";
-    ctx.fillRect(g.x + 8, g.y + 8, g.w - 16, g.h - 8);
-    if (g.open) {
-      ctx.fillStyle = "#0284c7";
-      ctx.fillRect(g.x + 10, g.y + 10, g.w - 20, g.h - 10);
-      ctx.fillStyle = "#7dd3fc";
-      ctx.fillRect(g.x + 18, g.y + 16, g.w - 36, g.h - 16);
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(g.x + 24, g.y + 22, g.w - 48, g.h - 22);
-    }
-    ctx.strokeStyle = g.open ? "#38bdf8" : "#475569";
-    ctx.lineWidth = 3;
-    ctx.strokeRect(g.x, g.y, g.w, g.h);
 
     // 8. Radiant Glowing Rune Chests (matching reference glowing cyan cube)
     for (let ci = 0; ci < this.chests.length; ci++) {
@@ -1365,7 +1890,7 @@ export class AbyssEngine {
       elite: "#fbbf24",
     };
     for (const e of this.enemies) {
-      if (e.dead) continue;
+      if (e.dead || e.x < cx0 || e.x > cx1 || e.y < cy0 || e.y > cy1) continue;
       const spr = this.sprites[e.type] || this.sprites.melee;
       const glowCol = enemyGlowColor[e.type] || "#ef4444";
       const ecx = Math.round(e.x + e.w / 2);
@@ -1463,7 +1988,7 @@ export class AbyssEngine {
     // 12. Player + Blazing Eye Glow + Luminous Weapon Held in Hand!
     const pl = this.player;
     const moving = Math.abs(pl.vx) > 25;
-    const inAir = !pl.onGround;
+    const inAir = !pl.grounded;
     const pSpr = inAir
       ? this.sprites.playerJump
       : !moving
@@ -1635,25 +2160,63 @@ export class AbyssEngine {
     ctx.fillRect(0, 0, W, H);
 
     // Stage / Boss Banner + Cinematic Letterbox Bars
-    if (this.bannerTimer > 0) {
+    const cin = this.state === "cinematic";
+    if (cin || this.bannerTimer > 0) {
       ctx.save();
-      const bAlpha = Math.min(1, this.bannerTimer);
+      const bAlpha = cin ? 1 : Math.min(1, this.bannerTimer);
       ctx.globalAlpha = bAlpha;
-      // Subtle cinematic top & bottom letterbox bars during stage/boss intro
-      const barH = Math.round(28 * bAlpha);
-      ctx.fillStyle = "rgba(4, 2, 10, 0.88)";
+      const barH = cin ? 74 : Math.round(28 * bAlpha);
+      ctx.fillStyle = "rgba(4, 2, 10, 0.92)";
       ctx.fillRect(0, 0, W, barH);
       ctx.fillRect(0, H - barH, W, barH);
-      ctx.fillStyle = "rgba(8, 12, 28, 0.82)";
-      ctx.fillRect(0, H * 0.22 - 28, W, 56);
-      ctx.fillStyle = "#38bdf8";
-      ctx.fillRect(0, H * 0.22 - 28, W, 2);
-      ctx.fillRect(0, H * 0.22 + 26, W, 2);
-      ctx.fillStyle = "#fef08a";
-      ctx.font = "bold 24px monospace";
-      ctx.textAlign = "center";
-      ctx.fillText(this.bannerText, W / 2, H * 0.22 + 8);
+      if (this.bannerTimer > 0) {
+        ctx.globalAlpha = Math.min(1, this.bannerTimer);
+        ctx.fillStyle = "rgba(8, 12, 28, 0.82)";
+        ctx.fillRect(0, H * 0.22 - 28, W, 56);
+        ctx.fillStyle = "#38bdf8";
+        ctx.fillRect(0, H * 0.22 - 28, W, 2);
+        ctx.fillRect(0, H * 0.22 + 26, W, 2);
+        ctx.fillStyle = "#fef08a";
+        ctx.font = "bold 24px monospace";
+        ctx.textAlign = "center";
+        ctx.fillText(this.bannerText, W / 2, H * 0.22 + 8);
+      }
+      if (cin) {
+        ctx.globalAlpha = 0.75 + 0.25 * Math.sin(t * 4);
+        ctx.fillStyle = "#cbd5e1";
+        ctx.font = "14px monospace";
+        ctx.textAlign = "center";
+        ctx.fillText(this.lang === "en" ? "Press any key / tap to skip" : "Tekan tombol apa saja / ketuk untuk melewati", W / 2, H - 28);
+      }
       ctx.restore();
+    }
+
+    // Interaction prompt (screen space)
+    if (this.prompt && this.state === "playing" && !this.transition) {
+      const o = this.prompt.obj;
+      const en = this.lang === "en";
+      const text = this.prompt.kind === "rest" ? (en ? "[E] Rest at bonfire" : "[E] Istirahat di api unggun") : (en ? "[E] Enter the door" : "[E] Masuki pintu");
+      const px = o.x + o.w / 2 - this.camera.x, py = o.y - this.camera.y - 16;
+      ctx.save();
+      ctx.font = "bold 15px monospace";
+      const tw = ctx.measureText(text).width + 22;
+      ctx.fillStyle = "rgba(8, 6, 14, 0.88)";
+      ctx.fillRect(Math.round(px - tw / 2), Math.round(py - 22), Math.round(tw), 28);
+      ctx.strokeStyle = this.prompt.kind === "rest" ? "#f472b6" : "#fbbf24";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(Math.round(px - tw / 2), Math.round(py - 22), Math.round(tw), 28);
+      ctx.fillStyle = "#fef9c3";
+      ctx.textAlign = "center";
+      ctx.fillText(text, Math.round(px), Math.round(py - 3));
+      ctx.restore();
+    }
+
+    // Door travel fade
+    if (this.transition) {
+      const tr = this.transition;
+      const a = tr.phase === "out" ? tr.t / tr.dur : 1 - tr.t / tr.dur;
+      ctx.fillStyle = `rgba(2, 1, 6, ${Math.max(0, Math.min(1, a))})`;
+      ctx.fillRect(0, 0, W, H);
     }
   }
 }
