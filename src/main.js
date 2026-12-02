@@ -184,7 +184,7 @@ function renderArmory() {
     const eq = save.equippedWeapon === w.id;
     const cost = 35 * lv;
     return `<div class="card">
-      <div><h3>${w.name[lang]} (Lv ${lv})</h3><p>${w.desc[lang]}</p></div>
+      <div>${engine.weaponIconURL(w.id) ? `<img src="${engine.weaponIconURL(w.id)}" alt="" style="float:left;height:56px;margin:0 10px 4px 0;image-rendering:pixelated">` : ""}<h3>${w.name[lang]} (Lv ${lv})</h3><p>${w.desc[lang]}</p></div>
       <div class="btn-row" style="margin-top:6px;">
         <button class="btn ${eq ? "primary" : ""}" data-eq-w="${w.id}">${eq ? t(lang, "equipped") : t(lang, "equip")}</button>
         <button class="btn" data-up-w="${w.id}">${t(lang, "upgrade")} (${cost})</button>
