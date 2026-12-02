@@ -148,6 +148,12 @@ export class AbyssEngine {
     this.resetRunState();
   }
 
+  weaponIconURL(id) {
+    const key = id === "butcher_axe" ? "weapon_axe" : id === "twin_daggers" ? "weapon_dualIcon" : id === "rusted_sword" ? "weapon_sword" : null;
+    const c = key && this.sprites[key];
+    return c ? c.toDataURL() : "";
+  }
+
   getBiome() {
     return BIOMES[this.wd ? this.wd.biome : 0] || BIOMES[0];
   }
@@ -174,8 +180,8 @@ export class AbyssEngine {
     this.player = {
       x: 110,
       y: 480,
-      w: 30,
-      h: 42,
+      w: 26,
+      h: 52,
       vx: 0,
       vy: 0,
       facing: 1,
@@ -1628,6 +1634,45 @@ export class AbyssEngine {
     ctx.restore();
   }
 
+  /** draws the equipped weapon in the hand. Origin = player's top-centre, +x = facing direction. */
+  drawHeldWeapon(ctx, pl, wId) {
+    const easeOut = (p) => 1 - Math.pow(1 - p, 3);
+    const swing = pl.atkVisual > 0 ? 1 - pl.atkVisual / 0.18 : -1; // 0..1 while attacking, else -1
+    const odd = pl.combo % 2 === 1;
+    const lerp = (a, b, p) => a + (b - a) * p;
+    const draw = (key, x, y, ang, pivot) => {
+      const spr = this.sprites["weapon_" + key];
+      if (!spr) return;
+      ctx.save();
+      ctx.translate(Math.round(x), Math.round(y));
+      ctx.rotate(ang);
+      ctx.drawImage(spr, -pivot[0] * 2, -pivot[1] * 2);
+      ctx.restore();
+    };
+    const hx = 11, hy = pl.h - 26; // hand position relative to the body
+    if (wId === "rusted_sword") {
+      const ang = swing < 0 ? -0.2 + Math.sin(pl.animTime * 3) * 0.03 : odd ? lerp(-1.15, 1.3, easeOut(swing)) : lerp(1.3, -0.95, easeOut(swing));
+      draw("sword", hx + (swing >= 0 ? 6 * Math.sin(swing * Math.PI) : 0), hy, ang, [5.4, 14.7]);
+    } else if (wId === "butcher_axe") {
+      const ang = swing < 0 ? -0.4 + Math.sin(pl.animTime * 2.4) * 0.03 : odd ? lerp(-1.35, 1.55, easeOut(swing)) : lerp(-0.9, 1.7, easeOut(swing));
+      draw("axe", hx + 1 + (swing >= 0 ? 6 * Math.sin(swing * Math.PI) : 0), hy + 2, ang, [8.0, 18.5]);
+    } else if (wId === "twin_daggers") {
+      const mainAng = swing >= 0 && odd ? lerp(-1.0, 1.25, easeOut(swing)) : -0.12;
+      const offAng = swing >= 0 && !odd ? lerp(-1.0, 1.25, easeOut(swing)) : -0.5;
+      draw("dual", hx - 7, hy + 3, offAng, [4.8, 16.5]); // off-hand (behind)
+      draw("dual", hx + 1, hy, mainAng, [4.8, 16.5]);    // main hand
+    } else {
+      // spear (no reference art): simple glowing shaft
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      ctx.fillStyle = "#c084fc";
+      ctx.fillRect(hx - 2, hy - 20, 7, 22);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(hx, hy - 18, 3, 18);
+      ctx.restore();
+    }
+  }
+
   render() {
     const ctx = this.ctx;
     const W = this.canvas.width;
@@ -1981,7 +2026,7 @@ export class AbyssEngine {
       ctx.globalAlpha = ratio * 0.45;
       ctx.translate(Math.round(ai.x + ai.w / 2), Math.round(ai.y));
       ctx.scale(ai.facing, 1);
-      ctx.drawImage(this.sprites.playerRun1, -Math.round(ai.w / 2) - 4, -2, ai.w + 8, ai.h + 2);
+      ctx.drawImage(this.sprites.playerRun1, -21, ai.h - 50, 42, 51);
       ctx.restore();
     }
 
@@ -2006,31 +2051,17 @@ export class AbyssEngine {
     ctx.translate(pcx, Math.round(pl.y));
     ctx.scale(pl.facing, 1);
     if (pl.invuln > 0 && Math.floor(pl.invuln * 18) % 2 === 0) ctx.globalAlpha = 0.5;
-    ctx.drawImage(pSpr, -Math.round(pl.w / 2) - 5, -2, pl.w + 10, pl.h + 2);
+    ctx.drawImage(pSpr, -21, pl.h - 50, 42, 51);
 
-    // Draw glowing held weapon (matches glowing cyan blade in reference!)
+    // Held weapon (pixel art derived from the reference images; mirrors with facing so it never points backwards)
     const wId = this.save?.equippedWeapon || "rusted_sword";
     const wColor =
-      wId === "butcher_axe"
-        ? "#fb923c"
-        : wId === "dusk_spear"
-        ? "#c084fc"
-        : wId === "twin_daggers"
-        ? "#f43f5e"
-        : "#38bdf8";
-    const wx = 12;
-    const wy = 22;
-    ctx.save();
-    ctx.globalCompositeOperation = "lighter";
-    ctx.fillStyle = wColor;
-    ctx.fillRect(wx - 2, wy - 20, 7, 22);
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(wx, wy - 18, 3, 18);
-    ctx.restore();
+      wId === "butcher_axe" ? "#fb923c" : wId === "dusk_spear" ? "#c084fc" : wId === "twin_daggers" ? "#e2e8f0" : "#f87171";
+    this.drawHeldWeapon(ctx, pl, wId);
     ctx.restore();
 
     // Weapon ambient bloom
-    this.drawGlow(ctx, pcx + pl.facing * 16, Math.round(pl.y + 14), 32, wColor, 0.45);
+    this.drawGlow(ctx, pcx + pl.facing * 16, Math.round(pl.y + 18), 30, wColor, 0.3);
 
     // Blood Shield glowing aura
     if (pl.shieldHp > 0) {
