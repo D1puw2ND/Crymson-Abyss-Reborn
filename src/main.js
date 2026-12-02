@@ -7,6 +7,7 @@ import { AbyssEngine } from "./abyss/engine.js";
 import { exportSourceCodeZip } from "./abyss/exporter.js";
 
 const LEADERBOARD_KEY = "high_score";
+const WORLD_NAMES = { 1: "Blood Forest", 2: "Ashen Ruins", 3: "Cursed Catacombs", 4: "Infernal Domain", 5: "Abyssal Throne" };
 
 const canvas = document.getElementById("game");
 const hud = document.getElementById("hud");
@@ -17,6 +18,7 @@ const touchControls = document.getElementById("touch-controls");
 const audio = new AudioManager();
 let save = loadSave();
 let lang = save.settings.lang || detectLocale();
+
 audio.musicVol = save.settings.musicVol;
 audio.sfxVol = save.settings.sfxVol;
 
@@ -41,6 +43,9 @@ const engine = new AbyssEngine(canvas, audio, save, {
   onRewardOpen: (rewards) => renderRewardOverlay(rewards),
   onRunEnd: (victory) => handleRunEnd(victory),
 });
+
+engine.lang = lang;
+window.__abyss = engine; // debug hook (used by automated tests)
 
 // --- PlayDrop SDK & Host Lifecycle ---
 async function initHost() {
@@ -138,7 +143,7 @@ function syncUi() {
   hud.hidden = !playing;
   const isTouch = window.matchMedia?.("(pointer: coarse)").matches || "ontouchstart" in window;
   touchControls.hidden = !(playing && isTouch);
-  if (playing) overlay.hidden = true;
+  if (playing || engine.state === "cinematic") overlay.hidden = true;
 }
 
 function renderMainMenu() {
@@ -146,13 +151,13 @@ function renderMainMenu() {
   hud.hidden = true;
   touchControls.hidden = true;
   overlay.hidden = false;
-  const hasCp = !!save.checkpoint;
+  const hasCp = !!(save.checkpoint && save.checkpoint.world);
   overlay.innerHTML = `
     <div class="panel">
       <h1>${t(lang, "title")}</h1>
       <div class="sub">${t(lang, "subtitle")} · ${t(lang, "souls")}: ${save.souls} · ${t(lang, "bestScore")}: ${save.bestScore}</div>
       <div class="btn-row">
-        ${hasCp ? `<button class="btn primary" id="m-cont">${t(lang, "continueRun")} (Stage ${save.checkpoint.stage})</button>` : ""}
+        ${hasCp ? `<button class="btn primary" id="m-cont">${t(lang, "continueRun")} (${WORLD_NAMES[save.checkpoint.world] || ""})</button>` : ""}
         <button class="btn ${hasCp ? "" : "primary"}" id="m-new">${hasCp ? t(lang, "newGame") : t(lang, "play")}</button>
         <button class="btn" id="m-armory">${t(lang, "armory")}</button>
         <button class="btn" id="m-shop">${t(lang, "shop")}</button>
@@ -332,6 +337,7 @@ function renderSettings() {
   });
   document.getElementById("s-lang").addEventListener("click", () => {
     lang = lang === "id" ? "en" : "id";
+    engine.lang = lang;
     save.settings.lang = lang;
     try { localStorage.setItem("crimson_abyss_lang", lang); } catch {}
     persistSave(); renderSettings();
@@ -381,10 +387,35 @@ function renderPauseOverlay() {
   overlay.innerHTML = `<div class="panel"><h2>${t(lang, "paused")}</h2>
     <div class="btn-row">
       <button class="btn primary" id="p-res">${t(lang, "resume")}</button>
+      <button class="btn" id="p-map">${t(lang, "openMap")}</button>
       <button class="btn" id="p-menu">${t(lang, "mainMenu")}</button>
     </div></div>`;
   document.getElementById("p-res").addEventListener("click", () => { engine.state = "playing"; overlay.hidden = true; });
+  document.getElementById("p-map").addEventListener("click", () => renderMapOverlay("pause"));
   document.getElementById("p-menu").addEventListener("click", renderMainMenu);
+}
+
+let mapTimer = null;
+function closeMapOverlay(back) {
+  clearInterval(mapTimer); mapTimer = null;
+  if (back === "pause") renderPauseOverlay();
+  else { engine.state = "playing"; overlay.hidden = true; syncUi(); }
+}
+function renderMapOverlay(back = "play") {
+  if (back === "play") { if (engine.state !== "playing") return; engine.state = "paused"; }
+  overlay.hidden = false;
+  overlay.innerHTML = `<div class="panel" style="width:min(1020px,96vw)">
+    <h2>${t(lang, "mapTitle")} · ${engine.wd.name}</h2>
+    <canvas id="map-cv" width="1000" height="540" style="width:100%;background:rgba(8,12,32,0.92);border:2px solid var(--border);border-radius:6px;image-rendering:pixelated"></canvas>
+    <div class="hint">${t(lang, "mapHint")}</div>
+    <div class="btn-row"><button class="btn primary" id="map-close">${t(lang, "back")}</button></div>
+  </div>`;
+  const cv = document.getElementById("map-cv");
+  const draw = () => engine.drawMapTo(cv);
+  draw();
+  clearInterval(mapTimer);
+  mapTimer = setInterval(draw, 300);
+  document.getElementById("map-close").addEventListener("click", () => closeMapOverlay(back));
 }
 
 function renderRewardOverlay(rewards) {
@@ -404,8 +435,7 @@ function renderRewardOverlay(rewards) {
   </div>`;
   overlay.querySelectorAll("[data-rew]").forEach((b) => b.addEventListener("click", () => {
     rewards[+b.dataset.rew].apply();
-    engine.loadStage(engine.stage + 1, true);
-    engine.state = "playing";
+    engine.resumeAfterReward();
     overlay.hidden = true;
     syncUi();
   }));
@@ -419,23 +449,25 @@ function renderEndOverlay(victory) {
     <div class="grid">
       <div class="card"><h3>${t(lang, "score")}</h3><p>${engine.score}</p></div>
       <div class="card"><h3>${t(lang, "bestScore")}</h3><p>${challengeState.best}</p></div>
-      <div class="card"><h3>${t(lang, "stage")}</h3><p>${engine.stage}</p></div>
+      <div class="card"><h3>${t(lang, "stage")}</h3><p>${engine.wd ? engine.wd.name : ""}</p></div>
       <div class="card"><h3>${t(lang, "totalKills")}</h3><p>${save.totalKills}</p></div>
     </div>
     <div class="btn-row">
-      ${!victory && save.checkpoint ? `<button class="btn primary" id="e-cp">${t(lang, "retryCheckpoint")}</button>` : ""}
-      <button class="btn ${victory ? "primary" : ""}" id="e-new">${t(lang, "newRun")}</button>
+      ${victory ? `<button class="btn primary" id="e-keep">${t(lang, "keepExploring")}</button>` : `<button class="btn primary" id="e-respawn">${t(lang, "respawnRest")}</button>`}
+      <button class="btn" id="e-new">${t(lang, "newRun")}</button>
       ${canChallenge && challengeState.best > 0 ? `<button class="btn primary" id="e-chal">${t(lang, "challengeFriends")}</button>` : ""}
       <button class="btn" id="e-menu">${t(lang, "mainMenu")}</button>
     </div>
   </div>`;
-  document.getElementById("e-cp")?.addEventListener("click", () => engine.continueFromCheckpoint());
-  document.getElementById("e-new")?.addEventListener("click", () => engine.startNewRun());
+  document.getElementById("e-respawn")?.addEventListener("click", () => { audio.playUi(); overlay.hidden = true; engine.respawnAtRest(); });
+  document.getElementById("e-keep")?.addEventListener("click", () => { audio.playUi(); overlay.hidden = true; engine.state = "playing"; syncUi(); });
+  document.getElementById("e-new")?.addEventListener("click", () => { overlay.hidden = true; engine.startNewRun(); });
   document.getElementById("e-menu")?.addEventListener("click", renderMainMenu);
   const cBtn = document.getElementById("e-chal");
   if (cBtn) cBtn.addEventListener("click", () => sendFriendChallenge(cBtn));
 }
 
+let miniTick = 0;
 function updateHud() {
   if (engine.state !== "playing") return;
   const pl = engine.player;
@@ -444,12 +476,13 @@ function updateHud() {
   document.getElementById("hud-lvl-txt").textContent = `${t(lang, "level")} ${pl.level}`;
   document.getElementById("hud-hp-bar").style.width = `${Math.max(0, (pl.hp / pl.maxHp) * 100)}%`;
   document.getElementById("hud-exp-bar").style.width = `${Math.min(100, (pl.exp / pl.expNext) * 100)}%`;
-  document.getElementById("hud-stage").textContent = `${t(lang, "stage")} ${engine.stage}`;
+  document.getElementById("hud-stage").textContent = engine.wd ? engine.wd.name.toUpperCase() : "";
   document.getElementById("hud-score").textContent = `${t(lang, "score")} ${engine.score}`;
   document.getElementById("hud-souls").textContent = `${t(lang, "souls")} ${save.souls}`;
   document.getElementById("hud-pwr").textContent = `${t(lang, "power")} ${st.powerRating}`;
-  const foes = engine.enemies.filter((e) => !e.dead).length + (engine.boss && !engine.boss.dead ? 1 : 0);
-  document.getElementById("hud-foes").textContent = foes > 0 ? `${t(lang, "enemiesLeft")} ${foes}` : t(lang, "gateOpen");
+  const slain = engine.killedInWorld, total = engine.enemyTotal;
+  document.getElementById("hud-foes").textContent = slain >= total && total > 0 ? t(lang, "gateOpen") : `${t(lang, "enemiesLeft")} ${slain}/${total}`;
+  if (engine.state === "playing" && (miniTick++ % 6 === 0)) engine.drawMiniTo(document.getElementById("minimap"));
   document.getElementById("hud-flask").textContent = `${pl.flasks}`;
 
   const buffNames = Object.keys(pl.buffs).map((k) => k.replace("_", " ").toUpperCase());
@@ -468,7 +501,7 @@ function updateHud() {
   }
 
   const bossBar = document.getElementById("boss-bar");
-  if (engine.boss && !engine.boss.dead) {
+  if (engine.boss && !engine.boss.dead && engine.boss.awake) {
     bossBar.hidden = false;
     document.getElementById("boss-name").textContent = `${engine.boss.name[lang]} — ${engine.boss.title[lang]}`;
     document.getElementById("boss-hp-fill").style.width = `${Math.max(0, (engine.boss.hp / engine.boss.maxHp) * 100)}%`;
@@ -480,13 +513,15 @@ function updateHud() {
 // --- Input Wiring (PC + Mobile Touch + PlayDrop Controller) ---
 window.addEventListener("keydown", (e) => {
   audio.unlock();
+  if (engine.state === "cinematic") { e.preventDefault(); engine.skipCinematic(); return; }
+  if (e.code === "Tab") e.preventDefault();
   engine.keys.add(e.code);
   const k = e.key.toLowerCase();
   if (e.code === "KeyW" || e.code === "Space" || e.code === "ArrowUp") {
     e.preventDefault();
     engine.triggerJump();
   } else if (e.code === "KeyS" || e.code === "ArrowDown") {
-    engine.triggerDrop();
+    // S alone does nothing now: hold S + press Jump/Space to drop through a platform
   } else if (k === "j") {
     engine.triggerAttack();
   } else if (k === "k") {
@@ -499,15 +534,21 @@ window.addEventListener("keydown", (e) => {
     engine.triggerSkill(2);
   } else if (k === "q") {
     engine.triggerFlask();
-  } else if (k === "m") {
+  } else if (k === "e") {
+    engine.interact();
+  } else if (k === "m" || e.code === "Tab") {
+    if (engine.state === "playing") renderMapOverlay("play");
+    else if (mapTimer) closeMapOverlay("play");
+  } else if (k === "n") {
     audio.toggleMute();
   } else if (k === "p" || e.code === "Escape") {
     if (engine.state === "playing") { engine.state = "paused"; renderPauseOverlay(); }
-    else if (engine.state === "paused") { engine.state = "playing"; overlay.hidden = true; }
+    else if (engine.state === "paused") { if (mapTimer) closeMapOverlay("play"); else { engine.state = "playing"; overlay.hidden = true; } }
   }
 });
 window.addEventListener("keyup", (e) => engine.keys.delete(e.code));
 
+canvas.addEventListener("pointerdown", () => { if (engine.state === "cinematic") engine.skipCinematic(); });
 canvas.addEventListener("mousedown", (e) => {
   audio.unlock();
   if (e.button === 0) engine.triggerAttack();
@@ -546,7 +587,9 @@ joyBase.addEventListener("pointerup", resetJoy);
 joyBase.addEventListener("pointercancel", resetJoy);
 
 const bindTouch = (id, fn) => document.getElementById(id).addEventListener("pointerdown", (e) => { e.preventDefault(); audio.unlock(); fn(); });
-bindTouch("t-atk", () => engine.triggerAttack());
+bindTouch("t-atk", () => { if (engine.state === "cinematic") engine.skipCinematic(); else engine.triggerAttack(); });
+bindTouch("t-act", () => engine.interact());
+bindTouch("t-map", () => renderMapOverlay("play"));
 bindTouch("t-dash", () => engine.triggerDash());
 bindTouch("t-jump", () => engine.triggerJump());
 bindTouch("t-flask", () => engine.triggerFlask());
